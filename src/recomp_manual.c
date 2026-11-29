@@ -537,7 +537,7 @@ static int fps_cap_30(void)
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("FO2_FPS_CAP");
-        v = e && atoi(e) == 30;
+        v = e ? (atoi(e) == 30) : 1;
         fprintf(stderr, "[fps] cap: %s\n", v ? "30 (title)" : "60 (FO2_FPS_CAP=30 for 30)");
     }
     return v;

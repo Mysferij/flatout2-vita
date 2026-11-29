@@ -1535,7 +1535,7 @@ static int ready(void)
     s_state = -1;
     s_trace = getenv("RECOMP_GL_TRACE") != NULL;
 #if defined(__vita__)
-    vglInitExtended(0, 960, 544, 12 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
+    vglInitExtended(0, 720, 408, 12 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
 #else
     if (nv2a_gl_adopt_window((void **)&s_win, (void **)&s_ctx)) {
         /* The host already made the window and context (a loading screen)
@@ -3002,7 +3002,7 @@ static void gl_flip(void)
 #if defined(__vita__)
     ww = 960; wh = 544;
     fbo_bind(0);
-    viewport_set(960, 544);
+    viewport_set(720, 408);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);

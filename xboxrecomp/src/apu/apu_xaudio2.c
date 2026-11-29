@@ -347,6 +347,7 @@ int xa2_init(void)
     if (e && atoi(e) >= 2 && atoi(e) <= 64) g_sdla_target = atoi(e);
     e = getenv("RECOMP_AUDIO_VOLUME");
     if (e) xa2_set_master_volume((float)atoi(e) / 100.0f);
+    else xa2_set_master_volume(2.0f);
 
     if (!SDL_WasInit(SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
         fprintf(stderr, "[AUDIO] SDL audio init failed: %s\n", SDL_GetError());
