@@ -1292,11 +1292,10 @@ void recomp_unimpl(const char *text, uint32_t va)
     if (stop) abort();
 }
 extern void sub_000DFDC0_gen(void); void sub_000DFDC0(void) { sub_000DFDC0_gen(); }
+extern void sub_000E0280_gen(void);
 void sub_000E0280(void)
 {
-    RECOMP_RR_DECL
-    g_eax = 0u;
-    g_esp += 4u;
+    sub_000E0280_gen();
 }
 
 /* [VITA_PAD] diagnostic spam is off unless FO2X_VITA_PAD_TRACE=1. */
