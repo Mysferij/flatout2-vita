@@ -343,8 +343,8 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
         /* Convert to 16-bit and write (not accumulate) into frame buffer.
          * Each of the 8 sub-frames writes its own 32-sample slice. */
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            d->monitor.frame_buf[off + i][0] = apu_s16_from_float(lr[i][0] * 32767.0f);
-            d->monitor.frame_buf[off + i][1] = apu_s16_from_float(lr[i][1] * 32767.0f);
+            d->monitor.frame_buf[off + i][0] = (int16_t)lrintf(lr[i][0] * 32767.0f);
+            d->monitor.frame_buf[off + i][1] = (int16_t)lrintf(lr[i][1] * 32767.0f);
         }
     }
 

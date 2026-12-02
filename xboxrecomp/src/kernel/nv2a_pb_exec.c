@@ -4661,6 +4661,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         }
         nv[0x400100 / 4] &= ~1u;
         nv[0x400108 / 4] = 0;
+        nv[0x000100 / 4] &= ~0x1000u;
         nv[0x400720 / 4] = 1;
         xbox_set_irq_line(3, 0);
         xbox_Nv2aHoldInterrupts(0);
@@ -4865,11 +4866,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              * retired them, and D3D's two-entry flip queue was overwritten:
              * NFSU2's PersistDisplay then waited on a flip whose vblank had
              * gone by. */
-#if defined(__vita__)
-            ULONGLONG give_up = GetTickCount64();
-#else
             ULONGLONG give_up = GetTickCount64() + 250;
-#endif
             for (;;) {
                 flip_apply_retired();
                 if (s_gpu->flip_read != s_gpu->flip_write)
@@ -4891,8 +4888,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                                     : s_gpu->flip_read + 1;
                     break;
                 }
-                DWORD remain = (DWORD)(give_up - GetTickCount64());
-                WaitForSingleObject(driver_event(), remain > 0 ? remain : 1);
+                WaitForSingleObject(driver_event(), 1);
             }
         } else {
             /* The stall ends when the buffer being read is the one just
@@ -5077,8 +5073,8 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                 s_reg_dirty[w >> 4] = 1;
             }
             if (s_vp.const_load < VP_CONSTS)
-                s_vp.c[s_vp.const_load][slot & 3u] = p[i];
-            if ((slot & 3u) == 3)
+                memcpy(&s_vp.c[s_vp.const_load][slot % 4], &p[i], 4);
+            if (slot % 4 == 3)
                 s_vp.const_load++;
         }
         s_vp.gen++;

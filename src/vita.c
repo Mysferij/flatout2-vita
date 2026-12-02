@@ -122,12 +122,6 @@ static void log_drain(void)
 void vita_log(const char *fmt, ...)
 {
     if (s_no_log) return;
-    if (strstr(fmt, "[READ") || strstr(fmt, "[ntavm]") || strstr(fmt, "[HEAP") ||
-        strstr(fmt, "[KERNEL]   ordinal") || strstr(fmt, "[GPU]   0x") ||
-        strstr(fmt, "[fb] step") || strstr(fmt, "[IRQLHOLD]") || strstr(fmt, "[apu-step]") ||
-        strstr(fmt, "[GL] tex_get") || strstr(fmt, "[NV2A] DMA_PUT") ||
-        strstr(fmt, "[KERNEL] summary") || strstr(fmt, "[timer]"))
-        return;
     char buf[768];
     va_list ap;
     int n;
@@ -143,6 +137,11 @@ void vita_log(const char *fmt, ...)
     if (strstr(buf, "[READ") || strstr(buf, "[ntavm]") || strstr(buf, "[HEAP") ||
         strstr(buf, "[KERNEL]   ordinal") || strstr(buf, "[GPU]   0x") ||
         strstr(buf, "[fb] step") || strstr(buf, "[IRQLHOLD]") || strstr(buf, "[apu-step]") || strstr(buf, "[GL] tex_get") || strstr(buf, "[NV2A] DMA_PUT") || strstr(buf, "[KERNEL] summary") || strstr(buf, "[timer]"))
+        return;
+
+    if (strstr(buf, "[READ") || strstr(buf, "[ntavm]") || strstr(buf, "[HEAP") ||
+        strstr(buf, "[KERNEL]   ordinal") || strstr(buf, "[GPU]   0x") ||
+        strstr(buf, "[fb] step") || strstr(buf, "[IRQLHOLD]") || strstr(buf, "[apu-step]") || strstr(buf, "[GL] tex_get") || strstr(buf, "[NV2A] DMA_PUT") || strstr(buf, "[KERNEL] summary"))
         return;
 
     pthread_mutex_lock(&s_log_lock);

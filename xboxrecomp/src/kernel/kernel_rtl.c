@@ -271,28 +271,24 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
     CRITICAL_SECTION* found = NULL;
     size_t home, i;
     XBOX_CS_SLOT* slot;
-    static XBOX_THREAD_LOCAL uintptr_t t_last_key;
-    static XBOX_THREAD_LOCAL CRITICAL_SECTION* t_last_cs;
 
     if (!key)
         return NULL;
-
-    if (t_last_cs && t_last_key == key)
-        return t_last_cs;
-
     home = (size_t)((key >> 4) % XBOX_CS_TABLE_SIZE);
 
+    /* Lock-free lookup: after start-up almost every call finds an existing
+     * entry, and taking the table lock (shared or exclusive) for each of
+     * those put a global serialisation point in front of the title's own
+     * locks. The key is published with release after the CS is live, so an
+     * acquire load that sees it sees a usable lock. */
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
         slot = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
         uintptr_t k = __atomic_load_n(&slot->key, __ATOMIC_ACQUIRE);
         if (k == key) { found = &slot->cs; break; }
         if (k == 0) break;
     }
-    if (found) {
-        t_last_key = key;
-        t_last_cs = found;
+    if (found)
         return found;
-    }
 
     AcquireSRWLockExclusive(&g_cs_table_lock);
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
@@ -307,10 +303,6 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
         }
     }
     ReleaseSRWLockExclusive(&g_cs_table_lock);
-    if (found) {
-        t_last_key = key;
-        t_last_cs = found;
-    }
 
     if (!found && !g_cs_table_full) {
         g_cs_table_full = 1;
@@ -545,6 +537,7 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         }
         fprintf(stderr, "  [CS] enters=%ld leaves=%ld (outstanding %ld)\n",
                 g_cs_enters, g_cs_leaves, g_cs_enters - g_cs_leaves);
+        xbox_guest_backtrace(10);
         fflush(stderr);
     }
     EnterCriticalSection(cs);

@@ -72,7 +72,12 @@ void apu_limiter_run(ApuLimiter *lim, float *lr, int frames, float ceiling)
  * with its ceiling at -6 dBFS (16384), so nothing the guest or the mixers
  * produce reaches full scale in a headset. Only one output path runs, so
  * one limiter state serves them all. */
-static float g_xa2_volume = 0.5f;
+static inline int16_t apu_s16_from_float(float x) {
+    if (x >= 32767.0f) return 32767;
+    if (x <= -32768.0f) return -32768;
+    return (int16_t)x;
+}
+static float g_xa2_volume = 0.75f;
 
 void apu_output_safety(const int16_t *in, int16_t *out, int n)
 {
@@ -85,7 +90,7 @@ void apu_output_safety(const int16_t *in, int16_t *out, int n)
           ? n - done : (int)(sizeof buf / sizeof buf[0]);
         for (i = 0; i < k; i++)
             buf[i] = (float)in[done + i] * g_xa2_volume;
-        apu_limiter_run(&lim, buf, k / 2, 16384.0f);
+        apu_limiter_run(&lim, buf, k / 2, 24576.0f);
         for (i = 0; i < k; i++)
             out[done + i] = apu_s16_from_float(buf[i]);
     }

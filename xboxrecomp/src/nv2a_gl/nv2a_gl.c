@@ -72,20 +72,17 @@ static int           s_new_obj;          /* this operation uses something new */
  * synchronous log on an SD card. */
 static void gl_step_done(const char *what)
 {
-    int upload;
+    int upload = what[0] == 't';          /* "texture upload": part of a draw */
     if (s_finish < 0)
         s_finish = getenv("RECOMP_GL_FINISH") != NULL;
-    if (!s_finish) {
-        if (what[0] != 't') s_new_obj = 0;
-        return;
-    }
-    upload = what[0] == 't';
-    glFinish();
-    if (s_new_obj)
-        fprintf(stderr, "  [GL] %s done\n", what);
-    else if (what[0] == 's') {
-        static unsigned swaps;
-        fprintf(stderr, "  [GL] frame %u swapped\n", ++swaps);
+    if (s_finish) {
+        glFinish();
+        if (s_new_obj)
+            fprintf(stderr, "  [GL] %s done\n", what);
+        else if (what[0] == 's') {        /* "swap": one line a frame, a heartbeat */
+            static unsigned swaps;
+            fprintf(stderr, "  [GL] frame %u swapped\n", ++swaps);
+        }
     }
     if (!upload)
         s_new_obj = 0;                    /* the draw that uses it reports too */
@@ -106,13 +103,6 @@ static uint64_t hz_now(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-static int s_hz_on = -1;
-static int hz_on(void)
-{
-    if (s_hz_on < 0)
-        s_hz_on = !xbox_log_quiet();
-    return s_hz_on;
 }
 static GLuint        s_cur_prog;         /* what glUseProgram last got */
 static void state_dirty(void);
@@ -604,9 +594,9 @@ static size_t s_vita_voff = 0, s_vita_ioff = 0;
 #define VITA_VSTREAM_BYTES (512 * 1024)
 static uint32_t vita_next_pow2(uint32_t v)
 {
-    if (v <= 1)
-        return 1;
-    return 1u << (32 - __builtin_clz(v - 1));
+    uint32_t p = 1;
+    while (p < v) p <<= 1;
+    return p;
 }
 #endif
 
@@ -752,27 +742,9 @@ if (s_decode && (color == 0x06 || color == 0x07) && w >= 1 && h >= 1) {
         const uint32_t *src = (const uint32_t *)((const uint8_t *)xbox_GetMemoryOffset() + va);
 #endif
         uint32_t x, y, fill = color == 0x07 ? 0xFF000000u : 0;
-        static uint32_t *s_sw_lut;
-        static uint32_t s_sw_cap;
-        if (w + h > s_sw_cap) {
-            uint32_t *nl = (uint32_t *)realloc(s_sw_lut, (size_t)(w + h) * sizeof(uint32_t));
-            if (nl) { s_sw_lut = nl; s_sw_cap = w + h; }
-        }
-        if (s_sw_lut && s_sw_cap >= w + h) {
-            uint32_t *lx = s_sw_lut, *ly = s_sw_lut + w;
-            for (x = 0; x < w; x++) lx[x] = swizzle_index(x, 0, w, h);
-            for (y = 0; y < h; y++) ly[y] = swizzle_index(0, y, w, h);
-            for (y = 0; y < h; y++) {
-                uint32_t *row = s_decode + (size_t)y * w;
-                uint32_t sy = ly[y];
-                for (x = 0; x < w; x++)
-                    row[x] = src[sy + lx[x]] | fill;
-            }
-        } else {
-            for (y = 0; y < h; y++)
-                for (x = 0; x < w; x++)
-                    s_decode[(size_t)y * w + x] = src[swizzle_index(x, y, w, h)] | fill;
-        }
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                s_decode[(size_t)y * w + x] = src[swizzle_index(x, y, w, h)] | fill;
 #if defined(__vita__)
         {
             size_t npx = (size_t)w * h, pi;
@@ -984,7 +956,6 @@ typedef struct {
     GLuint     prog;
     GLint      u_c, u_surf, u_aa, u_m, u_vpoff, u_xform;
     GLint      u_t[4], u_tscale, u_c0, u_c1, u_fc0, u_fc1, u_fogcolor, u_afunc, u_aref, u_fogp;
-    GLint      u_htex;
     uint32_t   used;
     int        vpc_valid;       /* vpc holds what this program's "c" was given */
     uint32_t   vpc_gen;         /* ... as of the executor's constant version */
@@ -1410,7 +1381,6 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
     p->u_fc1 = glGetUniformLocation(p->prog, "u_fc1");
     p->u_afunc = glGetUniformLocation(p->prog, "u_alpha_func");
     p->u_aref = glGetUniformLocation(p->prog, "u_alpha_ref");
-    p->u_htex = glGetUniformLocation(p->prog, "u_has_tex");
     glUseProgram(p->prog);
     s_cur_prog = p->prog;
     for (i = 0; i < 4; i++) {
@@ -1554,18 +1524,7 @@ __attribute__((weak)) int nv2a_gl_screen_size(int *w, int *h)
 
 /* ── Render state ─────────────────────────────────────────────────── */
 
-static float s_byte_f[256];
-static int s_byte_f_ready;
-static float byte_f(uint32_t v, int shift)
-{
-    if (!s_byte_f_ready) {
-        int i;
-        for (i = 0; i < 256; i++)
-            s_byte_f[i] = (float)i / 255.0f;
-        s_byte_f_ready = 1;
-    }
-    return s_byte_f[(v >> shift) & 0xFF];
-}
+static float byte_f(uint32_t v, int shift) { return (float)((v >> shift) & 0xFF) / 255.0f; }
 
 static void argb_vec4(uint32_t v, float out[4])
 {
@@ -1926,10 +1885,10 @@ static int upload_vertices(const Nv2aRawBatch *b)
         if (col_slot >= 0 && (b->attr_direct & (1u << col_slot)) && b->direct[col_slot].ptr) {
             const uint8_t *src = b->direct[col_slot].ptr + (size_t)v * b->direct[col_slot].stride;
             if (b->direct[col_slot].type == 0 || b->direct[col_slot].type == 4) {
-                buf[1][v * 4 + 0] = byte_f(src[2], 0);
-                buf[1][v * 4 + 1] = byte_f(src[1], 0);
-                buf[1][v * 4 + 2] = byte_f(src[0], 0);
-                buf[1][v * 4 + 3] = byte_f(src[3], 0);
+                buf[1][v * 4 + 0] = src[2] / 255.0f;
+                buf[1][v * 4 + 1] = src[1] / 255.0f;
+                buf[1][v * 4 + 2] = src[0] / 255.0f;
+                buf[1][v * 4 + 3] = src[3] / 255.0f;
             } else if (b->direct[col_slot].type == 2) {
                 memcpy(buf[1] + v * 4, src, 16);
             }
@@ -2090,7 +2049,7 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     uint32_t n, a, i;
     GLintptr idx_at;
     GLenum mode, idx_type = GL_UNSIGNED_INT;
-    float tscale[4][2], c0[8][4], c1[8][4], fog[4], surf[4], aa[2];
+    float tscale[4][2], c0[8][4], c1[8][4], fog[4], surf[4], aa[2], m[16];
 
     if (!ready())
         return;
@@ -2126,9 +2085,9 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     }
     {
         uint32_t made = s_prog_made;
-        uint64_t t0 = hz_on() ? hz_now() : 0;
+        uint64_t t0 = hz_now();
         p = prog_get(b, &pk);
-        if (hz_on() && s_prog_made != made) {
+        if (s_prog_made != made) {
             s_hz_progs += s_prog_made - made;
             s_hz_prog_ns += hz_now() - t0;
         }
@@ -2143,20 +2102,18 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
 
     {
         uint32_t texs = s_hz_texs;
-        uint64_t t0 = hz_on() ? hz_now() : 0;
+        uint64_t t0 = hz_now();
         for (i = 0; i < 4; i++)
             bind_stage(r, (int)i, tscale[i]);
-        if (hz_on() && s_hz_texs != texs)
+        if (s_hz_texs != texs)
             s_hz_tex_ns += hz_now() - t0;
     }
-    if (p->u_c0 >= 0 || p->u_c1 >= 0) {
-        for (i = 0; i < 8; i++) {
-            argb_vec4(r[0xA60 / 4 + i], c0[i]);
-            argb_vec4(r[0xA80 / 4 + i], c1[i]);
-        }
+    for (i = 0; i < 8; i++) {
+        argb_vec4(r[0xA60 / 4 + i], c0[i]);
+        argb_vec4(r[0xA80 / 4 + i], c1[i]);
     }
-    if (p->u_fogcolor >= 0) {
-        uint32_t fc = r[0x2A8 / 4];
+    {
+        uint32_t fc = r[0x2A8 / 4];            /* R in the low byte */
         fog[0] = byte_f(fc, 0); fog[1] = byte_f(fc, 8);
         fog[2] = byte_f(fc, 16); fog[3] = byte_f(fc, 24);
     }
@@ -2166,6 +2123,7 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     surf[3] = 0.5f - 0.5f * (float)s->w / (float)s->pw;   /* see nv2a_snap */
     aa[0] = b->aa_sx > 0 ? b->aa_sx : 1.0f;
     aa[1] = b->aa_sy > 0 ? b->aa_sy : 1.0f;
+    memcpy(m, b->composite, sizeof m);
 
     /* 192 constants are 3 KB, and most draws in a row share them: upload
      * only when they changed since this program last got them. */
@@ -2200,22 +2158,20 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
          * program already holds. */
         struct GlUni u;
         memset(&u, 0, sizeof u);
-        if (p->u_surf >= 0) memcpy(u.surf, surf, sizeof u.surf);
-        if (p->u_aa >= 0) memcpy(u.aa, aa, sizeof u.aa);
-        if (p->u_m >= 0) memcpy(u.m, b->composite, sizeof u.m);
-        if (p->u_vpoff >= 0) memcpy(u.vpoff, b->vp_offset, sizeof u.vpoff);
-#if !defined(__vita__)
-        if (p->u_tscale >= 0) memcpy(u.tscale, tscale, sizeof u.tscale);
-#endif
-        if (p->u_c0 >= 0) memcpy(u.c0, c0, sizeof u.c0);
-        if (p->u_c1 >= 0) memcpy(u.c1, c1, sizeof u.c1);
-        if (p->u_fogcolor >= 0) memcpy(u.fog, fog, sizeof u.fog);
-        if (p->u_fc0 >= 0) argb_vec4(r[0x1E20 / 4], u.fc[0]);
-        if (p->u_fc1 >= 0) argb_vec4(r[0x1E24 / 4], u.fc[1]);
-        if (p->u_aref >= 0) u.aref = (float)(r[0x340 / 4] & 0xFF);
-        if (p->u_fogp >= 0) nv2a_fog_params(r, b->xform, u.fogp);
-        if (p->u_xform >= 0) u.xform = b->xform == 1 ? 1 : 0;
-        if (p->u_afunc >= 0) u.afunc = r[0x300 / 4] ? (GLint)r[0x33C / 4] : 0x207;
+        memcpy(u.surf, surf, sizeof u.surf);
+        memcpy(u.aa, aa, sizeof u.aa);
+        memcpy(u.m, m, sizeof u.m);
+        memcpy(u.vpoff, b->vp_offset, sizeof u.vpoff);
+        memcpy(u.tscale, tscale, sizeof u.tscale);
+        memcpy(u.c0, c0, sizeof u.c0);
+        memcpy(u.c1, c1, sizeof u.c1);
+        memcpy(u.fog, fog, sizeof u.fog);
+        argb_vec4(r[0x1E20 / 4], u.fc[0]);      /* SPECULAR_FOG_FACTOR0/1 */
+        argb_vec4(r[0x1E24 / 4], u.fc[1]);
+        u.aref = (float)(r[0x340 / 4] & 0xFF);
+        nv2a_fog_params(r, b->xform, u.fogp);
+        u.xform = b->xform == 1 ? 1 : 0;
+        u.afunc = r[0x300 / 4] ? (GLint)r[0x33C / 4] : 0x207;
         if (!p->uni_valid || memcmp(&u, &p->uni, sizeof u) != 0) {
             p->uni = u;
             p->uni_valid = 1;
@@ -2224,7 +2180,10 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
             if (p->u_m >= 0) glUniform4fv(p->u_m, 4, u.m);
             if (p->u_vpoff >= 0) glUniform4fv(p->u_vpoff, 1, u.vpoff);
             if (p->u_xform >= 0) glUniform1i(p->u_xform, u.xform);
-#if !defined(__vita__)
+            #if defined(__vita__)
+            if (p->u_tscale >= 0) glUniform2fv(p->u_tscale, 1, &u.tscale[0][0]);
+
+#else
             if (p->u_tscale >= 0) glUniform2fv(p->u_tscale, 4, &u.tscale[0][0]);
 #endif
             if (p->u_c0 >= 0) glUniform4fv(p->u_c0, 8, &u.c0[0][0]);
@@ -2238,8 +2197,10 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
         }
 #if defined(__vita__)
         {
-            if (p->u_tscale >= 0) glUniform2fv(p->u_tscale, 1, &tscale[0][0]);
-            if (p->u_htex >= 0) glUniform1i(p->u_htex, (r[0x1B0C / 4] & 0x40000000u) ? 1 : 0);
+            GLint loc_ts0 = glGetUniformLocation(p->prog, "u_tscale0");
+            if (loc_ts0 >= 0) glUniform2fv(loc_ts0, 1, &tscale[0][0]);
+            GLint loc_ht = glGetUniformLocation(p->prog, "u_has_tex");
+            if (loc_ht >= 0) glUniform1i(loc_ht, (r[0x1B0C / 4] & 0x40000000u) ? 1 : 0);
         }
 #endif
     }
@@ -2342,6 +2303,9 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     glDisable(GL_CULL_FACE);
     if (b->xform != 1) glDisable(GL_DEPTH_TEST);
 #endif
+#if defined(__vita__)
+    if (b->xform != 1) glDisable(GL_CULL_FACE);
+#endif
 
     glBindVertexArray(s_vao);
     if (!upload_vertices(b))
@@ -2373,7 +2337,6 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     mode = gl_prim(b, &idx, &n);
     if (!n)
         return;
-#if !defined(__vita__)
     {
         /* 16-bit indices whenever the batch's vertices allow: half the bytes
          * through the ring, and the GPU's native index size. */
@@ -2404,7 +2367,6 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
             ring_done(&s_iring, idx_at, (GLsizeiptr)n * 2, dst, idx16);
         }
     }
-#endif
     {
         /* RECOMP_GL_FINISH=1: name each draw before it is submitted and wait
          * for the GPU to finish it. With a synchronous log, the last line
@@ -2482,7 +2444,6 @@ static void gl_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
     s = surf_bind(sf, rs ? rs->zeta_va : 0);
     if (!s)
         return;
-    s_drew_any = 1;
     glDisable(GL_SCISSOR_TEST);
     if (s_regs) {
         uint32_t hz = s_regs[0x1D98 / 4], vt = s_regs[0x1D9C / 4];
@@ -2632,7 +2593,12 @@ static void gl_flip(void)
             if (dump_every <= 0) dump_every = 60;
         }
     }
-    if (!s || s->used != s_frame - 1u || !s->tex) {
+    if (!s || !s_drew_any) {
+        /* Nothing to show yet -- no surface, or only cleared ones (a title
+         * clears to black long before its first frame): the host's
+         * placeholder (a loading screen), or
+         * at least a clear -- a buffer never drawn to reaches the screen as
+         * whatever the driver left in it. */
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(1, 1, 1, 1);
@@ -2670,6 +2636,12 @@ static void gl_flip(void)
      * creation size). */
 #if defined(__vita__)
     ww = 960; wh = 544;
+    for (int si = 0; si < GL_MAX_SURF; si++) {
+        if (s_surf[si].tex && s_surf[si].w >= 1280 && s_surf[si].h >= 480) {
+            s = &s_surf[si];
+            break;
+        }
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, 960, 544);
     glDisable(GL_SCISSOR_TEST);
@@ -2726,6 +2698,16 @@ static void gl_flip(void)
     }
 swap:
     gl_step_done("present");
+    {
+        static unsigned hb = 0;
+        hb++;
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(10, 10, (int)((hb % 120) * 3 + 12), 8);
+        glClearColor(0.95f, 0.45f, 0.05f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    }
     vglSwapBuffers(GL_FALSE);
     s_vita_voff = 0;
     s_vita_ioff = 0;
