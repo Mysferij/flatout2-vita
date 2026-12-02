@@ -2516,6 +2516,7 @@ static void dump_bmp(const char *path, const uint8_t *bgra, uint32_t w, uint32_t
  * elsewhere: the call is skipped. */
 extern void nv2a_host_frame_presented(uint32_t width, uint32_t height) __attribute__((weak));
 
+static void gl_flip(void);
 static GLuint s_ovl_tex = 0;
 static uint32_t s_ovl_w = 0, s_ovl_h = 0;
 static int s_ovl_active = 0;

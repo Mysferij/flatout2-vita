@@ -1295,107 +1295,165 @@ extern void sub_000DFDC0_gen(void); void sub_000DFDC0(void) { sub_000DFDC0_gen()
 extern void sub_000E0280_gen(void);
 void sub_000E0280(void)
 {
+#if defined(__vita__)
+    RECOMP_RR_DECL
+    g_eax = 0u;
+    g_esp += 4u;
+    return;
+#else
     sub_000E0280_gen();
+#endif
 }
+extern void sub_000E0460_gen(void); void sub_000E0460(void) { sub_000E0460_gen(); }
+extern void sub_000E05F0_gen(void); void sub_000E05F0(void) { sub_000E05F0_gen(); }
+extern void sub_000E0730_gen(void); void sub_000E0730(void) { sub_000E0730_gen(); }
+extern void sub_000E0CB0_gen(void); void sub_000E0CB0(void) { sub_000E0CB0_gen(); }
+extern void sub_000E0D80_gen(void); void sub_000E0D80(void) { sub_000E0D80_gen(); }
+extern void sub_0012E2D0_gen(void); void sub_0012E2D0(void) { sub_0012E2D0_gen(); }
+extern void sub_002D8417_gen(void); void sub_002D8417(void) { sub_002D8417_gen(); }
+extern void sub_002D63C4_gen(void); void sub_002D63C4(void) { sub_002D63C4_gen(); }
+extern void sub_002D65CF_gen(void); void sub_002D65CF(void) { sub_002D65CF_gen(); }
+extern void sub_002D6648_gen(void); void sub_002D6648(void) { sub_002D6648_gen(); }
+extern void sub_002D690A_gen(void); void sub_002D690A(void) { sub_002D690A_gen(); }
+extern void sub_002D6A53_gen(void); void sub_002D6A53(void) { sub_002D6A53_gen(); }
+extern void sub_002D6AF6_gen(void); void sub_002D6AF6(void) { sub_002D6AF6_gen(); }
+extern void sub_002D6B02_gen(void); void sub_002D6B02(void) { sub_002D6B02_gen(); }
+extern void sub_002D6CBF_gen(void); void sub_002D6CBF(void) { sub_002D6CBF_gen(); }
+extern void sub_002D70D5_gen(void); void sub_002D70D5(void) { sub_002D70D5_gen(); }
+extern void sub_002D7178_gen(void); void sub_002D7178(void) { sub_002D7178_gen(); }
+extern void sub_002D7733_gen(void); void sub_002D7733(void) { sub_002D7733_gen(); }
+extern void sub_002DD568_gen(void); void sub_002DD568(void) { sub_002DD568_gen(); }
 
-/* [VITA_PAD] diagnostic spam is off unless FO2X_VITA_PAD_TRACE=1. */
-static int fo2_vita_pad_trace(void)
+#if defined(__vita__)
+/* ── PS Vita XInput XAPI overrides ───────────────────────────────────────
+ *
+ * The XDK XInputGetState(HANDLE hDevice, PXINPUT_STATE pState) (lifted
+ * sub_002DDA1F, recomp_0046.c:10273) does this on success:
+ *   - zeroes pState[0..24];
+ *   - pState[0] = a byte of the device object (not reproduced here);
+ *   - DMAs the 20-byte XID input report into pState+1 .. pState+20.
+ * The report layout is the one usb_gamepad.c builds (the Linux path that
+ * works): report[0]=0 id, [1]=20 length, [2..3] digital buttons LE,
+ * [4..11] analog A B X Y Black White LTrig RTrig, [12..19] four signed
+ * LE stick axes LX LY RX RY.
+ *
+ * sub_002D736B (XGetDeviceChanges, per frame) refreshes the report at the
+ * last pState. */
+
+#include <psp2/ctrl.h>
+#include <psp2/power.h>
+
+void vita_log(const char *fmt, ...);
+
+static uint32_t g_fo2_pstate;   /* last pState handed to XInputGetState */
+
+static int16_t fo2_vita_axis(unsigned char raw, int invert)
 {
-    static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("FO2X_VITA_PAD_TRACE");
-        v = e && *e == 49;
-    }
-    return v;
+    int v = ((int)raw - 128) * 256;
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    if (v > -3500 && v < 3500) v = 0;
+    if (invert) v = -1 - v;
+    return (int16_t)v;
 }
 
 volatile uint32_t g_vita_sdl_buttons = 0u;
 volatile int16_t  g_vita_sdl_axes[4] = { 0, 0, 0, 0 };
 
-#if defined(__vita__)
-#include <psp2/kernel/threadmgr.h>
-static volatile uint32_t g_async_pad_btn = 0u;
-static volatile uint32_t g_async_pad_latch = 0u;
-static volatile uint8_t  g_async_lx = 128u, g_async_ly = 128u, g_async_rx = 128u, g_async_ry = 128u;
-static volatile int      g_async_pad_running = 0;
-static uint32_t s_ctrl_objs[4] = { 0u, 0u, 0u, 0u };
-
-static void fo2_vita_build_rep_from_async(uint8_t out[20], uint32_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry)
-{
-    uint16_t dig = 0u;
-    memset(out, 0, 20);
-    out[1] = 20;
-    if (buttons & SCE_CTRL_UP)       dig |= 0x0001u;
-    if (buttons & SCE_CTRL_DOWN)     dig |= 0x0002u;
-    if (buttons & SCE_CTRL_LEFT)     dig |= 0x0004u;
-    if (buttons & SCE_CTRL_RIGHT)    dig |= 0x0008u;
-    if (buttons & SCE_CTRL_START)    dig |= 0x0010u;
-    if (buttons & SCE_CTRL_SELECT)   dig |= 0x0020u;
-    if (buttons & SCE_CTRL_CROSS)    dig |= 0x1000u;
-    if (buttons & SCE_CTRL_CIRCLE)   dig |= 0x2000u;
-    if (buttons & SCE_CTRL_SQUARE)   dig |= 0x4000u;
-    if (buttons & SCE_CTRL_TRIANGLE) dig |= 0x8000u;
-    out[2] = (uint8_t)(dig & 0xFFu);
-    out[3] = (uint8_t)(dig >> 8);
-    if (buttons & SCE_CTRL_CROSS)    out[4] = 0xFFu;
-    if (buttons & SCE_CTRL_CIRCLE)   out[5] = 0xFFu;
-    if (buttons & SCE_CTRL_SQUARE)   out[6] = 0xFFu;
-    if (buttons & SCE_CTRL_TRIANGLE) out[7] = 0xFFu;
-    if (buttons & SCE_CTRL_LTRIGGER) out[10] = 0xFFu;
-    if (buttons & SCE_CTRL_RTRIGGER) out[11] = 0xFFu;
-    int16_t ax0 = fo2_vita_axis(lx, 0);
-    int16_t ax1 = fo2_vita_axis(ly, 1);
-    int16_t ax2 = fo2_vita_axis(rx, 0);
-    int16_t ax3 = fo2_vita_axis(ry, 1);
-    if (g_vita_sdl_axes[0]) ax0 = g_vita_sdl_axes[0];
-    if (g_vita_sdl_axes[1]) ax1 = g_vita_sdl_axes[1];
-    if (g_vita_sdl_axes[2]) ax2 = g_vita_sdl_axes[2];
-    if (g_vita_sdl_axes[3]) ax3 = g_vita_sdl_axes[3];
-    out[12] = (uint8_t)(ax0 & 0xFF); out[13] = (uint8_t)((uint16_t)ax0 >> 8);
-    out[14] = (uint8_t)(ax1 & 0xFF); out[15] = (uint8_t)((uint16_t)ax1 >> 8);
-    out[16] = (uint8_t)(ax2 & 0xFF); out[17] = (uint8_t)((uint16_t)ax2 >> 8);
-    out[18] = (uint8_t)(ax3 & 0xFF); out[19] = (uint8_t)((uint16_t)ax3 >> 8);
-}
-
-static void fo2_vita_poll_hardware_once(void)
-{
-    static int mode_set = 0;
-    static SceCtrlData buf[16] __attribute__((aligned(64)));
-    if (!mode_set) {
-        sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
-        sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
-        mode_set = 1;
-    }
-    uint32_t cur = 0u;
-    int rc1 = sceCtrlPeekBufferPositive(0, buf, 16);
-    if (rc1 > 0) {
-        int cnt = rc1 > 16 ? 16 : rc1;
-        for (int k = 0; k < cnt; k++) cur |= buf[k].buttons;
-        g_async_lx = buf[cnt - 1].lx;
-        g_async_ly = buf[cnt - 1].ly;
-        g_async_rx = buf[cnt - 1].rx;
-        g_async_ry = buf[cnt - 1].ry;
-    }
-    int rc2 = sceCtrlPeekBufferPositive2(1, buf, 16);
-    if (rc2 > 0) {
-        int cnt = rc2 > 16 ? 16 : rc2;
-        for (int k = 0; k < cnt; k++) cur |= buf[k].buttons;
-    }
-    g_async_pad_btn = cur | g_vita_sdl_buttons;
-}
-#endif
-
 static void fo2_vita_report(uint8_t out[20])
 {
-#if defined(__vita__)
-    fo2_vita_poll_hardware_once();
-    fo2_vita_build_rep_from_async(out, g_async_pad_btn, g_async_lx, g_async_ly, g_async_rx, g_async_ry);
-#else
+    static int sampling_set;
+    static uint16_t last_btn = 0xFFFFu;
+    static SceCtrlData pad __attribute__((aligned(64)));
+    uint16_t dig = 0;
+    int i;
+
+    /* Clocks and stderr buffering are set at boot (vita_boot, src/vita.c). */
+    if (!sampling_set) {
+        int rc_m1 = sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+        int rc_m2 = sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
+        fprintf(stderr, "[VITA_PAD] SamplingMode -> %d, Ext -> %d\n", rc_m1, rc_m2);
+        fflush(stderr);
+        sampling_set = 1;
+    }
+    static SceCtrlData s_buf[64] __attribute__((aligned(64)));
+    memset(&pad, 0, sizeof pad);
+    pad.lx = pad.ly = pad.rx = pad.ry = 128;
+    int rc_ctrl = sceCtrlPeekBufferPositive(0, s_buf, 64);
+    if (rc_ctrl > 0) {
+        int cnt = rc_ctrl > 64 ? 64 : rc_ctrl;
+        for (int k = 0; k < cnt; k++) pad.buttons |= s_buf[k].buttons;
+        pad.lx = s_buf[cnt - 1].lx;
+        pad.ly = s_buf[cnt - 1].ly;
+        pad.rx = s_buf[cnt - 1].rx;
+        pad.ry = s_buf[cnt - 1].ry;
+    }
+    int rc_ext = sceCtrlPeekBufferPositive2(1, s_buf, 64);
+    if (rc_ext > 0) {
+        int cnt = rc_ext > 64 ? 64 : rc_ext;
+        for (int k = 0; k < cnt; k++) pad.buttons |= s_buf[k].buttons;
+    }
+    pad.buttons |= g_vita_sdl_buttons;
+
     memset(out, 0, 20);
     out[1] = 20;
-#endif
+
+    if (pad.buttons & SCE_CTRL_UP)     dig |= 0x0001;
+    if (pad.buttons & SCE_CTRL_DOWN)   dig |= 0x0002;
+    if (pad.buttons & SCE_CTRL_LEFT)   dig |= 0x0004;
+    if (pad.buttons & SCE_CTRL_RIGHT)  dig |= 0x0008;
+    if (pad.buttons & SCE_CTRL_START)  dig |= 0x0010;
+    if (pad.buttons & SCE_CTRL_SELECT) dig |= 0x0020;
+    /* XINPUT_GAMEPAD digital bits for the face buttons: a title that reads
+     * wButtons (movie skip, menus) must see Cross as XINPUT_GAMEPAD_A
+     * (0x1000) as well as in the analog byte below. */
+    if (pad.buttons & SCE_CTRL_CROSS)    dig |= 0x1000u;   /* A */
+    if (pad.buttons & SCE_CTRL_CIRCLE)   dig |= 0x2000u;   /* B */
+    if (pad.buttons & SCE_CTRL_SQUARE)   dig |= 0x4000u;   /* X */
+    if (pad.buttons & SCE_CTRL_TRIANGLE) dig |= 0x8000u;   /* Y */
+    out[2] = (uint8_t)(dig & 0xFFu);
+    out[3] = (uint8_t)(dig >> 8);
+
+    out[4 + 0] = (pad.buttons & SCE_CTRL_CROSS)    ? 255 : 0;   /* A */
+    out[4 + 1] = (pad.buttons & SCE_CTRL_CIRCLE)   ? 255 : 0;   /* B */
+    out[4 + 2] = (pad.buttons & SCE_CTRL_SQUARE)   ? 255 : 0;   /* X */
+    out[4 + 3] = (pad.buttons & SCE_CTRL_TRIANGLE) ? 255 : 0;   /* Y */
+    out[4 + 4] = 0;                                              /* Black */
+    out[4 + 5] = 0;                                              /* White */
+    out[4 + 6] = (pad.buttons & SCE_CTRL_LTRIGGER) ? 255 : 0;   /* LTrig */
+    out[4 + 7] = (pad.buttons & SCE_CTRL_RTRIGGER) ? 255 : 0;   /* RTrig */
+
+    {
+        int16_t axes[4];
+        axes[0] = fo2_vita_axis(pad.lx, 0);
+        axes[1] = fo2_vita_axis(pad.ly, 1);
+        axes[2] = fo2_vita_axis(pad.rx, 0);
+        axes[3] = fo2_vita_axis(pad.ry, 1);
+        for (i = 0; i < 4; i++) {
+            out[12 + 2 * i]     = (uint8_t)((uint16_t)axes[i] & 0xFFu);
+            out[12 + 2 * i + 1] = (uint8_t)((uint16_t)axes[i] >> 8);
+        }
+    }
+
+    /* One line per change, so a Start press shows up as buttons=0x0010. */
+    {
+        static unsigned s_rep_n = 0;
+        s_rep_n++;
+        if (s_rep_n == 10u || (s_rep_n % 120u) == 0u) {
+            fprintf(stderr, "[VITA_PAD] rep #%u rc=%d raw1=0x%08X dig=0x%04X\n",
+                    s_rep_n, rc_ctrl, (unsigned)pad.buttons, (unsigned)dig);
+            fflush(stderr);
+        }
+    }
+    if (dig != last_btn) {
+        last_btn = dig;
+        vita_log("[VITA_XINPUT] buttons=0x%04X%s", (unsigned)dig,
+                 (dig & 0x0010u) ? " START" : "");
+    }
 }
 
+/* Write the report into guest memory at pState+1, byte by byte: the
+ * XInput buffer is not aligned for word stores. */
 static void fo2_vita_put_report(uint32_t pstate)
 {
     static uint8_t s_pkt = 1u;
@@ -1432,47 +1490,7 @@ void sub_001EB940(void)
 }
 
 static uint16_t g_vita_cur_btn = 0u;
-
-static uint16_t fo2_vita_buttons_from_report(const uint8_t rep[20])
-{
-    uint16_t wbtn, cur = 0u;
-
-    wbtn = (uint16_t)rep[2] | ((uint16_t)rep[3] << 8);
-    if (rep[4] > 0x1Eu) cur |= (1u << 0);
-    if (rep[5] > 0x1Eu) cur |= (1u << 1);
-    if (rep[6] > 0x1Eu) cur |= (1u << 2);
-    if (rep[7] > 0x1Eu) cur |= (1u << 3);
-    if (wbtn & 0x0010u) cur |= (1u << 8);
-    if (wbtn & 0x0020u) cur |= (1u << 9);
-    if (wbtn & 0x0001u) cur |= (1u << 10);
-    if (wbtn & 0x0002u) cur |= (1u << 11);
-    if (wbtn & 0x0004u) cur |= (1u << 12);
-    if (wbtn & 0x0008u) cur |= (1u << 13);
-    return cur;
-}
-
-static void fo2_vita_write_pad_slots(uint32_t self, uint16_t cur, uint16_t edge)
-{
-    uint32_t idx;
-
-    MEM8(self + 0x130u) = 1u;
-    for (uint32_t act = 0u; act < 20u; act++) {
-        if (MEM8(self + 0x78Cu + act) == 0xFFu)
-            MEM8(self + 0x78Cu + act) = (uint8_t)act;
-    }
-    for (idx = 0u; idx < 20u; idx++) {
-        uint32_t base = self + idx * 20u + 0x7ECu;
-        uint32_t bit = (idx < 14u) ? (1u << idx) : ((1u << 0) | (1u << 8));
-        if (edge & bit) MEM8(base) = 1u;
-        MEM32(base + 4u) = (cur & bit) ? 1u : 0u;
-    }
-    if (cur & ((1u << 8) | (1u << 0))) {
-        MEM32(self + 0x7B4u) = 1u;
-        MEM32(self + 0x7C4u) = 1u;
-        MEM32(self + 0x7B8u) = 1u;
-        MEM32(self + 0x7C8u) = 1u;
-    }
-}
+static uint16_t g_vita_edge_btn = 0u;
 
 static void fo2_vita_sync_pad_slots(uint32_t self, uint32_t arg_idx)
 {
@@ -1480,19 +1498,47 @@ static void fo2_vita_sync_pad_slots(uint32_t self, uint32_t arg_idx)
     (void)arg_idx;
     if (self >= 0x00100000u && self < 0x04000000u && MEM32(self + 0x140u) < 4u) {
         uint8_t rep[20];
-        uint16_t cur, edge;
         fo2_vita_report(rep);
-        cur = fo2_vita_buttons_from_report(rep);
-        edge = (uint16_t)(cur & ~g_vita_cur_btn);
+        uint16_t wbtn = (uint16_t)rep[2] | ((uint16_t)rep[3] << 8);
+        uint16_t cur = 0u;
+        if (rep[4] > 0x1Eu) cur |= (1u << 0);  /* 0: A / Cross */
+        if (rep[5] > 0x1Eu) cur |= (1u << 1);  /* 1: B / Circle */
+        if (rep[6] > 0x1Eu) cur |= (1u << 2);  /* 2: X / Square */
+        if (rep[7] > 0x1Eu) cur |= (1u << 3);  /* 3: Y / Triangle */
+        if (wbtn & 0x0010u) cur |= (1u << 8);  /* 8: Start */
+        if (wbtn & 0x0020u) cur |= (1u << 9);  /* 9: Select */
+        if (wbtn & 0x0001u) cur |= (1u << 10); /* 10: Up */
+        if (wbtn & 0x0002u) cur |= (1u << 11); /* 11: Down */
+        if (wbtn & 0x0004u) cur |= (1u << 12); /* 12: Left */
+        if (wbtn & 0x0008u) cur |= (1u << 13); /* 13: Right */
+        uint16_t new_edge = (uint16_t)(cur & ~g_vita_cur_btn);
+        if (new_edge) g_vita_edge_btn |= new_edge;
         g_vita_cur_btn = cur;
-        fo2_vita_write_pad_slots(self, cur, edge);
+
+        MEM8(self + 0x130u) = 1u;
+        for (uint32_t act = 0u; act < 20u; act++) {
+            if (MEM8(self + 0x78Cu + act) == 0xFFu)
+                MEM8(self + 0x78Cu + act) = (uint8_t)act;
+        }
+        for (uint32_t idx = 0u; idx < 20u; idx++) {
+            uint32_t base = self + idx * 20u + 0x7ECu;
+            uint32_t bit = (idx < 14u) ? (1u << idx) : ((1u << 0) | (1u << 8));
+            if (g_vita_edge_btn & bit) MEM8(base) = 1u;
+            MEM32(base + 4u) = (cur & bit) ? 1u : 0u;
+        }
+        if (cur & ((1u << 8) | (1u << 0))) {
+            MEM32(self + 0x7B4u) = 1u;
+            MEM32(self + 0x7C4u) = 1u;
+            MEM32(self + 0x7B8u) = 1u;
+            MEM32(self + 0x7C8u) = 1u;
+        }
     }
 #else
     (void)self; (void)arg_idx;
 #endif
 }
 
-
+static uint32_t s_ctrl_objs[4] = { 0u, 0u, 0u, 0u };
 static void fo2_vita_register_ctrl(uint32_t self)
 {
     if (self >= 0x00100000u && self < 0x04000000u) {
@@ -1543,22 +1589,39 @@ void fo2_vita_state_probe(void)
 void fo2_vita_frame_tick(void)
 {
 #if defined(__vita__)
+    static unsigned s_ftick = 0u;
+    s_ftick++;
     static uint16_t s_prev_frame_btn = 0u;
     uint8_t rep[20];
     fo2_vita_report(rep);
-    __sync_fetch_and_and(&g_async_pad_latch, 0u);
     uint16_t wbtn = (uint16_t)rep[2] | ((uint16_t)rep[3] << 8);
     uint16_t cur = 0u;
-    if (rep[4] > 0x1Eu) cur |= (1u << 0);
-    if (rep[5] > 0x1Eu) cur |= (1u << 1);
-    if (rep[6] > 0x1Eu) cur |= (1u << 2);
-    if (rep[7] > 0x1Eu) cur |= (1u << 3);
-    if (wbtn & 0x0010u) cur |= (1u << 8);
-    if (wbtn & 0x0020u) cur |= (1u << 9);
-    if (wbtn & 0x0001u) cur |= (1u << 10);
-    if (wbtn & 0x0002u) cur |= (1u << 11);
-    if (wbtn & 0x0004u) cur |= (1u << 12);
-    if (wbtn & 0x0008u) cur |= (1u << 13);
+    if (rep[4] > 0x1Eu) cur |= (1u << 0);  /* 0: A / Cross */
+    if (rep[5] > 0x1Eu) cur |= (1u << 1);  /* 1: B / Circle */
+    if (rep[6] > 0x1Eu) cur |= (1u << 2);  /* 2: X / Square */
+    if (rep[7] > 0x1Eu) cur |= (1u << 3);  /* 3: Y / Triangle */
+    if (wbtn & 0x0010u) cur |= (1u << 8);  /* 8: Start */
+    if (wbtn & 0x0020u) cur |= (1u << 9);  /* 9: Select */
+    if (wbtn & 0x0001u) cur |= (1u << 10); /* 10: Up */
+    if (wbtn & 0x0002u) cur |= (1u << 11); /* 11: Down */
+    if (wbtn & 0x0004u) cur |= (1u << 12); /* 12: Left */
+    if (wbtn & 0x0008u) cur |= (1u << 13); /* 13: Right */
+    if (cur != s_prev_frame_btn) {
+        fprintf(stderr, "[VITA_FRAME_PAD] cur=0x%04X (ctrl0=0x%08X)\n", (unsigned)cur, (unsigned)s_ctrl_objs[0]);
+        if (cur != 0u) {
+            fprintf(stderr, "[VITA_STACK]");
+            int printed = 0;
+            for (uint32_t sp = 0x01CA0D00u; sp < 0x01CA1200u && printed < 16; sp += 4u) {
+                uint32_t val = MEM32(sp);
+                if (val >= 0x00011000u && val < 0x00310000u) {
+                    fprintf(stderr, " %08X", (unsigned)val);
+                    printed++;
+                }
+            }
+            fprintf(stderr, "\n");
+        }
+        fflush(stderr);
+    }
     uint16_t edge = (uint16_t)(cur & ~s_prev_frame_btn);
     s_prev_frame_btn = cur;
 
@@ -1595,6 +1658,7 @@ void fo2_vita_frame_tick(void)
             MEM32(self + 0x7C8u) = 1u;
         }
     }
+    g_vita_edge_btn = edge;
     g_vita_cur_btn = cur;
 #endif
 }
@@ -1635,51 +1699,6 @@ void sub_001AF170(void)
     sub_001AF170_gen();
 }
 
-static uint64_t g_slot_gate_until[20] = { 0 };
-static uint8_t  g_slot_was_held[20] = { 0 };
-static uint64_t g_slot_hold_since[20] = { 0 };
-
-static void fo2_vita_consume_slot_edge(uint32_t self, uint32_t arg, uint32_t *peax)
-{
-#if defined(__vita__)
-    if (self >= 0x00100000u && self < 0x04000000u && arg < 20u) {
-        uint64_t now = sceKernelGetSystemTimeWide();
-        uint32_t bit = (arg < 14u) ? (1u << arg) : ((1u << 0) | (1u << 8));
-        int is_held = (g_vita_cur_btn & bit) ? 1 : 0;
-
-        if (!is_held) {
-            /* Button physically released: reset hold state, keep 100ms anti-bounce */
-            g_slot_was_held[arg] = 0u;
-            g_slot_hold_since[arg] = 0u;
-        }
-
-        if ((*peax & 0xFFu) != 0u) {
-            if (!g_slot_was_held[arg]) {
-                if (now < g_slot_gate_until[arg]) {
-                    *peax = (*peax & ~0xFFu);
-                } else {
-                    /* First trigger for this physical press */
-                    g_slot_was_held[arg] = 1u;
-                    g_slot_hold_since[arg] = now;
-                    g_slot_gate_until[arg] = now + 120000ULL;
-                }
-            } else {
-                /* Still holding the same press: allow repeat ONLY after 450ms hold, every 180ms */
-                if ((now - g_slot_hold_since[arg]) >= 450000ULL && now >= g_slot_gate_until[arg]) {
-                    g_slot_gate_until[arg] = now + 180000ULL;
-                } else {
-                    *peax = (*peax & ~0xFFu);
-                }
-            }
-            MEM8(self + arg * 20u + 0x7ECu) = 0u;
-            MEM8(self + 0x97Eu) = 0u;
-        }
-    }
-#else
-    (void)self; (void)arg; (void)peax;
-#endif
-}
-
 extern void sub_001EBA20_gen(void);
 void sub_001EBA20(void)
 {
@@ -1687,37 +1706,36 @@ void sub_001EBA20(void)
     uint32_t self = g_ecx, arg = MEM32(g_esp + 4u);
     fo2_vita_sync_pad_slots(self, arg);
     sub_001EBA20_gen();
-    fo2_vita_consume_slot_edge(self, arg, &g_eax);
+    static unsigned s_log_a20 = 0;
+    if (g_vita_cur_btn && s_log_a20 < 25u) {
+        s_log_a20++;
+        fprintf(stderr, "[MENU_PAD] 1EBA20 self=0x%08X arg=%u cur=0x%04X -> eax=0x%02X\n",
+                (unsigned)self, (unsigned)arg, (unsigned)g_vita_cur_btn, (unsigned)(g_eax & 0xFFu));
+    }
 }
 
 extern void sub_001EBB70_gen(void);
 void sub_001EBB70(void)
 {
     RECOMP_RR_DECL
-    uint32_t self = g_ecx, arg = MEM32(g_esp + 4u);
-    fo2_vita_sync_pad_slots(self, arg);
+    fo2_vita_sync_pad_slots(g_ecx, MEM32(g_esp + 4u));
     sub_001EBB70_gen();
-    fo2_vita_consume_slot_edge(self, arg, &g_eax);
 }
 
 extern void sub_001EBBF0_gen(void);
 void sub_001EBBF0(void)
 {
     RECOMP_RR_DECL
-    uint32_t self = g_ecx, arg = MEM32(g_esp + 4u);
-    fo2_vita_sync_pad_slots(self, arg);
+    fo2_vita_sync_pad_slots(g_ecx, MEM32(g_esp + 4u));
     sub_001EBBF0_gen();
-    fo2_vita_consume_slot_edge(self, arg, &g_eax);
 }
 
 extern void sub_001EBC20_gen(void);
 void sub_001EBC20(void)
 {
     RECOMP_RR_DECL
-    uint32_t self = g_ecx, arg = MEM32(g_esp + 4u);
-    fo2_vita_sync_pad_slots(self, arg);
+    fo2_vita_sync_pad_slots(g_ecx, MEM32(g_esp + 4u));
     sub_001EBC20_gen();
-    fo2_vita_consume_slot_edge(self, arg, &g_eax);
 }
 
 extern void sub_001EBF70_gen(void);
@@ -1744,7 +1762,7 @@ void sub_001EC1B0(void)
     uint32_t self = g_ecx;
     s_c1b0++;
     if (s_c1b0 == 1u || s_c1b0 == 60u) {
-        if (fo2_vita_pad_trace()) fprintf(stderr, "[VITA_PAD] sub_001EC1B0 #%u self=0x%08X\n", s_c1b0, (unsigned)self);
+        fprintf(stderr, "[VITA_PAD] sub_001EC1B0 #%u self=0x%08X\n", s_c1b0, (unsigned)self);
         fflush(stderr);
     }
     if (self >= 0x00100000u && self < 0x04000000u && MEM32(self + 0x140u) == 0u) {
