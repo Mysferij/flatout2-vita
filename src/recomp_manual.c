@@ -1367,25 +1367,21 @@ static volatile uint8_t  s_bg_lx = 128u, s_bg_ly = 128u, s_bg_rx = 128u, s_bg_ry
 static int fo2_bg_pad_worker(SceSize args, void *argp)
 {
     (void)args; (void)argp;
-    SceCtrlData b[8] __attribute__((aligned(64)));
+    SceCtrlData b __attribute__((aligned(64)));
     for (;;) {
         uint32_t btn = 0u;
-        int r1 = sceCtrlPeekBufferPositive(0, b, 8);
-        if (r1 > 0) {
-            int c = r1 > 8 ? 8 : r1;
-            for (int k = 0; k < c; k++) btn |= b[k].buttons;
-            s_bg_lx = b[c - 1].lx;
-            s_bg_ly = b[c - 1].ly;
-            s_bg_rx = b[c - 1].rx;
-            s_bg_ry = b[c - 1].ry;
+        if (sceCtrlPeekBufferPositive(0, &b, 1) > 0) {
+            btn |= b.buttons;
+            s_bg_lx = b.lx;
+            s_bg_ly = b.ly;
+            s_bg_rx = b.rx;
+            s_bg_ry = b.ry;
         }
-        int r2 = sceCtrlPeekBufferPositive2(1, b, 8);
-        if (r2 > 0) {
-            int c = r2 > 8 ? 8 : r2;
-            for (int k = 0; k < c; k++) btn |= b[k].buttons;
+        if (sceCtrlPeekBufferPositive2(1, &b, 1) > 0) {
+            btn |= b.buttons;
         }
         s_bg_btns = btn;
-        sceKernelDelayThread(16000);
+        sceKernelDelayThread(8000);
     }
     return 0;
 }
@@ -1725,6 +1721,46 @@ void sub_001AF170(void)
     sub_001AF170_gen();
 }
 
+static uint64_t g_slot_gate_until[20] = { 0 };
+static uint8_t  g_slot_was_held[20] = { 0 };
+static uint64_t g_slot_hold_since[20] = { 0 };
+
+static void fo2_vita_consume_slot_edge(uint32_t self, uint32_t arg, uint32_t *peax)
+{
+#if defined(__vita__)
+    if (self >= 0x00100000u && self < 0x04000000u && arg < 20u) {
+        uint32_t bit = (arg < 14u) ? (1u << arg) : ((1u << 0) | (1u << 8));
+        int is_held = (g_vita_cur_btn & bit) ? 1 : 0;
+        if (!is_held) {
+            g_slot_was_held[arg] = 0u;
+            g_slot_hold_since[arg] = 0u;
+            g_slot_gate_until[arg] = 0u;
+            *peax = (*peax & ~0xFFu);
+            return;
+        }
+        uint64_t now = sceKernelGetSystemTimeWide();
+        if (!g_slot_was_held[arg]) {
+            /* Instant response on press, even if game didn't set edge on this exact poll */
+            g_slot_was_held[arg] = 1u;
+            g_slot_hold_since[arg] = now;
+            g_slot_gate_until[arg] = now + 260000ULL;
+            *peax = (*peax & ~0xFFu) | 1u;
+        } else if (now >= g_slot_gate_until[arg]) {
+            /* Smooth auto-repeat every 110ms while held */
+            g_slot_gate_until[arg] = now + 110000ULL;
+            *peax = (*peax & ~0xFFu) | 1u;
+        } else {
+            /* Suppress duplicate reads within the same press */
+            *peax = (*peax & ~0xFFu);
+        }
+        MEM8(self + arg * 20u + 0x7ECu) = 0u;
+        MEM8(self + 0x97Eu) = 0u;
+    }
+#else
+    (void)self; (void)arg; (void)peax;
+#endif
+}
+
 extern void sub_001EBA20_gen(void);
 void sub_001EBA20(void)
 {
@@ -1732,6 +1768,7 @@ void sub_001EBA20(void)
     uint32_t self = g_ecx, arg = MEM32(g_esp + 4u);
     fo2_vita_sync_pad_slots(self, arg);
     sub_001EBA20_gen();
+    fo2_vita_consume_slot_edge(self, arg, &g_eax);
     static unsigned s_log_a20 = 0;
     if (g_vita_cur_btn && s_log_a20 < 25u) {
         s_log_a20++;
@@ -1744,24 +1781,30 @@ extern void sub_001EBB70_gen(void);
 void sub_001EBB70(void)
 {
     RECOMP_RR_DECL
-    fo2_vita_sync_pad_slots(g_ecx, MEM32(g_esp + 4u));
+    uint32_t self = g_ecx, arg = MEM32(g_esp + 4u);
+    fo2_vita_sync_pad_slots(self, arg);
     sub_001EBB70_gen();
+    fo2_vita_consume_slot_edge(self, arg, &g_eax);
 }
 
 extern void sub_001EBBF0_gen(void);
 void sub_001EBBF0(void)
 {
     RECOMP_RR_DECL
-    fo2_vita_sync_pad_slots(g_ecx, MEM32(g_esp + 4u));
+    uint32_t self = g_ecx, arg = MEM32(g_esp + 4u);
+    fo2_vita_sync_pad_slots(self, arg);
     sub_001EBBF0_gen();
+    fo2_vita_consume_slot_edge(self, arg, &g_eax);
 }
 
 extern void sub_001EBC20_gen(void);
 void sub_001EBC20(void)
 {
     RECOMP_RR_DECL
-    fo2_vita_sync_pad_slots(g_ecx, MEM32(g_esp + 4u));
+    uint32_t self = g_ecx, arg = MEM32(g_esp + 4u);
+    fo2_vita_sync_pad_slots(self, arg);
     sub_001EBC20_gen();
+    fo2_vita_consume_slot_edge(self, arg, &g_eax);
 }
 
 extern void sub_001EBF70_gen(void);
@@ -1904,7 +1947,7 @@ void sub_002D7308(void)
 {
     RECOMP_RR_DECL
 #if defined(__vita__)
-    g_xinput_announced = 0;
+    g_xinput_announced = 0; memset(g_slot_was_held, 0, sizeof g_slot_was_held); memset(g_slot_gate_until, 0, sizeof g_slot_gate_until);
     fprintf(stderr, "[VITA_XINPUT] XInitDevices (sub_002D7308) called -> reset g_xinput_announced=0\n");
     g_esp += 12u;                        /* ret 8: return address + 2 args */
     g_eax = 0u;
