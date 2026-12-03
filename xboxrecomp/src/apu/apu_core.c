@@ -1056,10 +1056,49 @@ static void mixer_render(int16_t frame_buf[][2], int num_samples)
     EnterCriticalSection(&g_mixer_cs);
     APU_STEP("mixer: lock taken\n");
 
+    /* Use fixed-point volume: VOICE_VOL_SHIFT = 8, so * vol becomes *vol >> 8.
+     * This avoids float multiply per sample. */
+    #define VOICE_VOL_SHIFT 8
+    #define MIX_S16(out, in, vol) \
+        do { int32_t _t = (in) * (vol >> VOICE_VOL_SHIFT); \
+             out = _t > 32767 ? 32767 : (_t < -32768 ? -32768 : _t); } while(0)
+
     for (int v = 0; v < APU_MIXER_MAX_VOICES; v++) {
         APUMixerVoice *voice = &g_mixer_voices[v];
+        /* Aggressive voice skipping: skip if inactive, no data, zero bytes,
+         * zero volume, or silence phase. */
         if (!voice->active || !voice->pcm_data || voice->pcm_bytes == 0)
             continue;
+        if (voice->volume == 0) {
+            /* Voice is muted - still advance position but don't mix */
+            uint32_t total_frames = voice->pcm_bytes / sizeof(int16_t);
+            if (voice->num_channels == 2) total_frames /= 2;
+            if (total_frames > 0) {
+                uint64_t inc = ((uint64_t)voice->sample_rate << 16) / 48000;
+                uint64_t pos = voice->play_offset;
+                uint64_t end = (uint64_t)total_frames << 16;
+                for (int i = 0; i < num_samples; i++) {
+                    pos += inc;
+                }
+                voice->play_offset = pos;
+            }
+            continue;
+        }
+        if (voice->volume > 0 && voice->volume <= 0.001f) {
+            /* Practically silent voice - skip mixing but advance */
+            uint32_t total_frames = voice->pcm_bytes / sizeof(int16_t);
+            if (voice->num_channels == 2) total_frames /= 2;
+            if (total_frames > 0) {
+                uint64_t inc = ((uint64_t)voice->sample_rate << 16) / 48000;
+                uint64_t pos = voice->play_offset;
+                uint64_t end = (uint64_t)total_frames << 16;
+                for (int i = 0; i < num_samples; i++) {
+                    pos += inc;
+                }
+                voice->play_offset = pos;
+            }
+            continue;
+        }
 
         uint32_t total_frames = voice->pcm_bytes / sizeof(int16_t);
         if (voice->num_channels == 2) total_frames /= 2;
@@ -1069,7 +1108,7 @@ static void mixer_render(int16_t frame_buf[][2], int num_samples)
         uint64_t inc = ((uint64_t)voice->sample_rate << 16) / 48000;
         uint64_t pos = voice->play_offset;
         uint64_t end = (uint64_t)total_frames << 16;
-        float vol = voice->volume;
+        int vol_fp = voice->volume * (1 << VOICE_VOL_SHIFT);
 
         for (int i = 0; i < num_samples; i++) {
             uint32_t src_frame = pos >> 16;
@@ -1088,10 +1127,10 @@ static void mixer_render(int16_t frame_buf[][2], int num_samples)
 
             int32_t left, right;
             if (voice->num_channels >= 2) {
-                left  = (int32_t)(voice->pcm_data[src_frame * 2] * vol);
-                right = (int32_t)(voice->pcm_data[src_frame * 2 + 1] * vol);
+                left  = (int32_t)((int32_t)voice->pcm_data[src_frame * 2] * vol_fp >> VOICE_VOL_SHIFT);
+                right = (int32_t)((int32_t)voice->pcm_data[src_frame * 2 + 1] * vol_fp >> VOICE_VOL_SHIFT);
             } else {
-                left = right = (int32_t)(voice->pcm_data[src_frame] * vol);
+                left = right = (int32_t)((int32_t)voice->pcm_data[src_frame] * vol_fp >> VOICE_VOL_SHIFT);
             }
 
             /* Accumulate (mix) into frame_buf with clamping */

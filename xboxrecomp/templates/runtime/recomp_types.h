@@ -127,6 +127,15 @@ extern uint32_t g_xbox_code_hi;
     ((_va) >= 0xFE000000u || g_xbox_code_hi == 0u || \
      ((_va) >= g_xbox_code_lo && (_va) < g_xbox_code_hi))
 
+/* 2-level indirect-call inline cache: (last_va -> last_fn).
+ * On the first call or target change, falls through to the full dispatch
+ * search (recomp_lookup_manual -> recomp_lookup -> recomp_lookup_kernel).
+ * On subsequent calls with the same target, costs ~2 loads + 1 compare,
+ * avoiding the binary search over every translated function.
+ * Invalidated by module reloads or dynamic code generation. */
+extern uint32_t g_icall_last_va;
+extern recomp_func_t g_icall_last_fn;
+
 /* ================================================================
  * Global registers
  * ================================================================ */
@@ -1207,14 +1216,20 @@ extern volatile uint64_t g_icall_guard_misses;
     g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
     g_icall_trace_idx++; \
     g_icall_count++; \
-    /* Skip garbage VAs outside code section + kernel thunk range */ \
-    if (!RECOMP_ICALL_IS_CODE(_va)) { \
-        recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
+    /* Check 2-level inline cache: last_va -> last_fn */ \
+    if (g_icall_last_va == _va) { \
+        _fn = g_icall_last_fn; \
+    } else { \
+        if (!RECOMP_ICALL_IS_CODE(_va)) { \
+            recomp_icall_not_code_log(_va); \
+            g_esp += 4; eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
+        } \
+        recomp_func_t _fn_tmp = recomp_lookup_manual(_va); \
+        if (!_fn_tmp) _fn_tmp = recomp_lookup(_va); \
+        if (!_fn_tmp) _fn_tmp = recomp_lookup_kernel(_va); \
+        g_icall_last_va = _va; g_icall_last_fn = _fn_tmp; \
+        _fn = _fn_tmp; \
     } \
-    recomp_func_t _fn = recomp_lookup_manual(_va); \
-    if (!_fn) _fn = recomp_lookup(_va); \
-    if (!_fn) _fn = recomp_lookup_kernel(_va); \
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
@@ -1234,13 +1249,20 @@ extern volatile uint64_t g_icall_guard_misses;
     g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
     g_icall_trace_idx++; \
     g_icall_count++; \
-    if (!RECOMP_ICALL_IS_CODE(_va)) { \
-        recomp_icall_not_code_log(_va); \
-        g_esp = (saved_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
+    /* Check 2-level inline cache: last_va -> last_fn */ \
+    if (g_icall_last_va == _va) { \
+        _fn = g_icall_last_fn; \
+    } else { \
+        if (!RECOMP_ICALL_IS_CODE(_va)) { \
+            recomp_icall_not_code_log(_va); \
+            g_esp = (saved_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
+        } \
+        recomp_func_t _fn_tmp = recomp_lookup_manual(_va); \
+        if (!_fn_tmp) _fn_tmp = recomp_lookup(_va); \
+        if (!_fn_tmp) _fn_tmp = recomp_lookup_kernel(_va); \
+        g_icall_last_va = _va; g_icall_last_fn = _fn_tmp; \
+        _fn = _fn_tmp; \
     } \
-    recomp_func_t _fn = recomp_lookup_manual(_va); \
-    if (!_fn) _fn = recomp_lookup(_va); \
-    if (!_fn) _fn = recomp_lookup_kernel(_va); \
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
@@ -1260,14 +1282,21 @@ extern volatile uint64_t g_icall_guard_misses;
     g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
     g_icall_trace_idx++; \
     g_icall_count++; \
-    if (!RECOMP_ICALL_IS_CODE(_va)) { \
-        recomp_icall_not_code_log(_va); \
-        g_esp = (saved_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
+    /* Check 2-level inline cache: last_va -> last_fn */ \
+    if (g_icall_last_va == _va) { \
+        _fn = g_icall_last_fn; \
+    } else { \
+        if (!RECOMP_ICALL_IS_CODE(_va)) { \
+            recomp_icall_not_code_log(_va); \
+            g_esp = (saved_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
+        } \
+        RECOMP_ICALL_OBSERVE_SITE((site), _va); \
+        recomp_func_t _fn_tmp = recomp_lookup_manual(_va); \
+        if (!_fn_tmp) _fn_tmp = recomp_lookup(_va); \
+        if (!_fn_tmp) _fn_tmp = recomp_lookup_kernel(_va); \
+        g_icall_last_va = _va; g_icall_last_fn = _fn_tmp; \
+        _fn = _fn_tmp; \
     } \
-    RECOMP_ICALL_OBSERVE_SITE((site), _va); \
-    recomp_func_t _fn = recomp_lookup_manual(_va); \
-    if (!_fn) _fn = recomp_lookup(_va); \
-    if (!_fn) _fn = recomp_lookup_kernel(_va); \
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \

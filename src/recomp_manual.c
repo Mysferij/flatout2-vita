@@ -1360,6 +1360,37 @@ static int16_t fo2_vita_axis(unsigned char raw, int invert)
 volatile uint32_t g_vita_sdl_buttons = 0u;
 volatile int16_t  g_vita_sdl_axes[4] = { 0, 0, 0, 0 };
 
+#if defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
+static volatile uint32_t s_bg_btns = 0u;
+static volatile uint8_t  s_bg_lx = 128u, s_bg_ly = 128u, s_bg_rx = 128u, s_bg_ry = 128u;
+static int fo2_bg_pad_worker(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    SceCtrlData b[8] __attribute__((aligned(64)));
+    for (;;) {
+        uint32_t btn = 0u;
+        int r1 = sceCtrlPeekBufferPositive(0, b, 8);
+        if (r1 > 0) {
+            int c = r1 > 8 ? 8 : r1;
+            for (int k = 0; k < c; k++) btn |= b[k].buttons;
+            s_bg_lx = b[c - 1].lx;
+            s_bg_ly = b[c - 1].ly;
+            s_bg_rx = b[c - 1].rx;
+            s_bg_ry = b[c - 1].ry;
+        }
+        int r2 = sceCtrlPeekBufferPositive2(1, b, 8);
+        if (r2 > 0) {
+            int c = r2 > 8 ? 8 : r2;
+            for (int k = 0; k < c; k++) btn |= b[k].buttons;
+        }
+        s_bg_btns = btn;
+        sceKernelDelayThread(16000);
+    }
+    return 0;
+}
+#endif
+
 static void fo2_vita_report(uint8_t out[20])
 {
     static int sampling_set;
@@ -1376,24 +1407,19 @@ static void fo2_vita_report(uint8_t out[20])
         fflush(stderr);
         sampling_set = 1;
     }
-    static SceCtrlData s_buf[64] __attribute__((aligned(64)));
+    static int s_bg_started = 0;
+    if (!s_bg_started) {
+        s_bg_started = 1;
+        SceUID tid = sceKernelCreateThread("fo2_pad_bg", fo2_bg_pad_worker, 0x70, 0x2000, 0, 0, NULL);
+        if (tid >= 0) sceKernelStartThread(tid, 0, NULL);
+    }
     memset(&pad, 0, sizeof pad);
-    pad.lx = pad.ly = pad.rx = pad.ry = 128;
-    int rc_ctrl = sceCtrlPeekBufferPositive(0, s_buf, 64);
-    if (rc_ctrl > 0) {
-        int cnt = rc_ctrl > 64 ? 64 : rc_ctrl;
-        for (int k = 0; k < cnt; k++) pad.buttons |= s_buf[k].buttons;
-        pad.lx = s_buf[cnt - 1].lx;
-        pad.ly = s_buf[cnt - 1].ly;
-        pad.rx = s_buf[cnt - 1].rx;
-        pad.ry = s_buf[cnt - 1].ry;
-    }
-    int rc_ext = sceCtrlPeekBufferPositive2(1, s_buf, 64);
-    if (rc_ext > 0) {
-        int cnt = rc_ext > 64 ? 64 : rc_ext;
-        for (int k = 0; k < cnt; k++) pad.buttons |= s_buf[k].buttons;
-    }
-    pad.buttons |= g_vita_sdl_buttons;
+    pad.buttons = s_bg_btns | g_vita_sdl_buttons;
+    pad.lx = s_bg_lx;
+    pad.ly = s_bg_ly;
+    pad.rx = s_bg_rx;
+    pad.ry = s_bg_ry;
+    int rc_ctrl = 1;
 
     memset(out, 0, 20);
     out[1] = 20;

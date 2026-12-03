@@ -2516,144 +2516,6 @@ static void dump_bmp(const char *path, const uint8_t *bgra, uint32_t w, uint32_t
  * elsewhere: the call is skipped. */
 extern void nv2a_host_frame_presented(uint32_t width, uint32_t height) __attribute__((weak));
 
-static void gl_flip(void);
-static GLuint s_ovl_tex = 0;
-static uint32_t s_ovl_w = 0, s_ovl_h = 0;
-static int s_ovl_active = 0;
-static uint64_t s_guest_flip_ns = 0;
-static int s_overlay_flip = 0;
-
-static void nv2a_gl_draw_overlay_quad(GLuint pprog)
-{
-    if (!s_ovl_active || !s_ovl_tex) return;
-    glUseProgram(pprog);
-    s_cur_prog = pprog;
-    active_unit(0);
-    bind_tex(s_ovl_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    /* Top-down YUV buffer -> flip V coordinates (1.0 at bottom, 0.0 at top) */
-    float qv[16] = {
-        -1.0f, -1.0f, 0.0f, 1.0f,
-         1.0f, -1.0f, 1.0f, 1.0f,
-        -1.0f,  1.0f, 0.0f, 0.0f,
-         1.0f,  1.0f, 1.0f, 0.0f
-    };
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glEnableVertexAttribArray(0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, qv);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, qv + 2);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glDisableVertexAttribArray(0);
-    glDisableVertexAttribArray(1);
-    s_attr_on = 0;
-    glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
-}
-
-static void nv2a_gl_overlay_tick(void)
-{
-    static uint64_t last_ns = 0;
-    static uint32_t *px = NULL;
-    static size_t px_cap = 0;
-    static uint32_t last_src = 0, last_vb = 0;
-    const uint8_t *mem;
-    const volatile uint32_t *pv;
-    uint32_t src, pitch, ow, oh, vb;
-    uint64_t now;
-
-    if (s_state <= 0) return;
-    mem = (const uint8_t *)xbox_GetMemoryOffset();
-    if (!mem) return;
-    pv = (const volatile uint32_t *)(mem + 0xFD008000u);
-    if (!(pv[0x700 / 4] & 1u)) {
-        s_ovl_active = 0;
-        last_src = 0;
-        return;
-    }
-    now = hz_now();
-    if (now - last_ns < 16000000ull) return;
-
-    src = (pv[0x900 / 4] + pv[0x920 / 4]) & 0x07FFFFFFu;
-    vb = pv[0x928 / 4] ^ pv[0x950 / 4];
-    pitch = pv[0x958 / 4] & 0x1FFFu;
-    ow = pv[0x950 / 4] & 0xFFFFu;
-    oh = pv[0x950 / 4] >> 16;
-    if (!pitch || !ow || !oh || ow > 2048 || oh > 2048) return;
-
-    if (src != last_src || vb != last_vb) {
-        last_src = src;
-        last_vb = vb;
-        last_ns = now;
-
-        size_t need = (size_t)ow * oh * 4u;
-        if (need > px_cap) {
-            free(px);
-            px_cap = need;
-            px = (uint32_t *)malloc(px_cap);
-            if (!px) { px_cap = 0; return; }
-        }
-        uint32_t pairs = ow >> 1;
-        if (pairs * 4u > pitch) pairs = pitch >> 2;
-        for (uint32_t y = 0; y < oh; y++) {
-            const uint8_t *line = mem + 0x80000000u + src + (size_t)y * pitch;
-            uint32_t *row = px + (size_t)y * ow;
-            for (uint32_t p2 = 0; p2 < pairs; p2++) {
-                const uint8_t *q = line + p2 * 4u;
-                int y0 = ((int)q[0] - 16) * 298;
-                int u  = (int)q[1] - 128;
-                int y1 = ((int)q[2] - 16) * 298;
-                int v  = (int)q[3] - 128;
-                int vr = 409 * v + 128;
-                int ug = -100 * u - 208 * v + 128;
-                int ub = 516 * u + 128;
-
-                int r0 = (y0 + vr) >> 8;
-                int g0 = (y0 + ug) >> 8;
-                int b0 = (y0 + ub) >> 8;
-                r0 = r0 < 0 ? 0 : (r0 > 255 ? 255 : r0);
-                g0 = g0 < 0 ? 0 : (g0 > 255 ? 255 : g0);
-                b0 = b0 < 0 ? 0 : (b0 > 255 ? 255 : b0);
-
-                int r1 = (y1 + vr) >> 8;
-                int g1 = (y1 + ug) >> 8;
-                int b1 = (y1 + ub) >> 8;
-                r1 = r1 < 0 ? 0 : (r1 > 255 ? 255 : r1);
-                g1 = g1 < 0 ? 0 : (g1 > 255 ? 255 : g1);
-                b1 = b1 < 0 ? 0 : (b1 > 255 ? 255 : b1);
-
-                /* GL_RGBA + GL_UNSIGNED_BYTE little-endian: R in bits 0..7, G in 8..15, B in 16..23, A in 24..31 */
-                row[p2 * 2u]      = 0xFF000000u | ((uint32_t)b0 << 16) | ((uint32_t)g0 << 8) | (uint32_t)r0;
-                row[p2 * 2u + 1u] = 0xFF000000u | ((uint32_t)b1 << 16) | ((uint32_t)g1 << 8) | (uint32_t)r1;
-            }
-        }
-        if (!s_ovl_tex || s_ovl_w != ow || s_ovl_h != oh) {
-            if (!s_ovl_tex) glGenTextures(1, &s_ovl_tex);
-            active_unit(0);
-            bind_tex(s_ovl_tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)ow, (GLsizei)oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
-            s_ovl_w = ow;
-            s_ovl_h = oh;
-        } else {
-            active_unit(0);
-            bind_tex(s_ovl_tex);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)ow, (GLsizei)oh, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        }
-        s_ovl_active = 1;
-    }
-
-    /* If title is playing an intro movie without calling flip itself for >80ms, present overlay directly */
-    if (s_ovl_active && (now - s_guest_flip_ns > 80000000ull)) {
-        s_overlay_flip = 1;
-        gl_flip();
-        s_overlay_flip = 0;
-    }
-}
-
 static void gl_flip(void)
 {
     state_dirty();
@@ -2666,7 +2528,6 @@ static void gl_flip(void)
 
     if (!ready())
         return;
-    if (!s_overlay_flip) s_guest_flip_ns = hz_now();
     s_frame++;
     fo2_vita_state_probe();
     {
@@ -2741,30 +2602,7 @@ static void gl_flip(void)
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(1, 1, 1, 1);
-        if (s_overlay_flip && s_ovl_active && s_ovl_tex) {
-            static GLuint oprog = 0;
-            if (!oprog) {
-                const char *pvs = "attribute vec2 aP; attribute vec2 aT; varying vec2 vT; void main(){ vT=aT; gl_Position=vec4(aP,0.0,1.0); }";
-                const char *pfs = "precision mediump float; varying vec2 vT; uniform sampler2D uS; void main(){ gl_FragColor=texture2D(uS, vT); }";
-                GLuint vs = glCreateShader(GL_VERTEX_SHADER);
-                GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
-                glShaderSource(vs, 1, &pvs, NULL); glCompileShader(vs);
-                glShaderSource(fs, 1, &pfs, NULL); glCompileShader(fs);
-                oprog = glCreateProgram();
-                glAttachShader(oprog, vs); glAttachShader(oprog, fs);
-                glBindAttribLocation(oprog, 0, "aP");
-                glBindAttribLocation(oprog, 1, "aT");
-                glLinkProgram(oprog);
-                glDeleteShader(vs); glDeleteShader(fs);
-                glUseProgram(oprog);
-                glUniform1i(glGetUniformLocation(oprog, "uS"), 0);
-            }
-            glViewport(0, 0, 960, 544);
-            glDisable(GL_DEPTH_TEST);
-            glDisable(GL_CULL_FACE);
-            glDisable(GL_BLEND);
-            nv2a_gl_draw_overlay_quad(oprog);
-        } else if (!nv2a_gl_draw_placeholder()) {
+        if (!nv2a_gl_draw_placeholder()) {
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT);
         }
@@ -3379,8 +3217,6 @@ static const Nv2aBackend s_backend_gl = {
 
 void nv2a_gl_install(void)
 {
-    extern void (*g_nv2a_overlay_tick)(void);
-    g_nv2a_overlay_tick = nv2a_gl_overlay_tick;
     {
         const char *e = getenv("RECOMP_GL_THREAD");
         s_q_on = e && *e == '1' && q_start();
