@@ -27,6 +27,17 @@
 #include <unistd.h>   /* _exit */
 #endif
 
+/* FO2X_LOG frame profiler (src/recomp_manual.c). Weak: the runtime also builds
+ * on its own. Bucket ids must match the enum there. */
+enum {
+    FO2_P_FENCE, FO2_P_VBLANK, FO2_P_PGRAPH, FO2_P_EXEC, FO2_P_EXECWAIT,
+    FO2_P_FLIPSTALL, FO2_P_GLDRAW, FO2_P_GLCLEAR, FO2_P_GLFLIP,
+    FO2_P_COUNT
+};
+extern int fo2_prof_on(void) __attribute__((weak));
+extern uint64_t fo2_prof_now(void) __attribute__((weak));
+extern void fo2_prof_add(int k, uint64_t ns) __attribute__((weak));
+
 /* Step markers for xbox_MemoryLayoutInit. On PS Vita stderr is not visible, so
  * every step also goes to ux0:data/fo2x/fo2x_log.txt through vita_log() (src/vita.c,
  * unbuffered sceIoWrite). Elsewhere the macro compiles to nothing. */
@@ -1754,11 +1765,15 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         static LARGE_INTEGER f, t_last;
                         static LONGLONG busy;
                         LARGE_INTEGER a, b;
+                        uint64_t _e0 = (fo2_prof_on && fo2_prof_on() && fo2_prof_now)
+                                     ? fo2_prof_now() : 0;
                         if (!f.QuadPart) { QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t_last); }
                         QueryPerformanceCounter(&a);
                         nv2a_pb_scan(put);
                         recomp_hw_progress();       /* fences released */
                         QueryPerformanceCounter(&b);
+                        if (_e0 && fo2_prof_add)
+                            fo2_prof_add(FO2_P_EXEC, fo2_prof_now() - _e0);
                         busy += b.QuadPart - a.QuadPart;
                         if (b.QuadPart - t_last.QuadPart > f.QuadPart) {
                             s_exec_busy_pct = (int)(100.0 * busy / (double)(b.QuadPart - t_last.QuadPart));

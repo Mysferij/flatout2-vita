@@ -41,6 +41,18 @@
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void *xbox_GuestPtr(uint32_t va);
 
+/* FO2X_LOG frame profiler (src/recomp_manual.c). Weak: this library also
+ * builds without the game's manual-override file. Bucket ids must match the
+ * enum there. */
+enum {
+    FO2_P_FENCE, FO2_P_VBLANK, FO2_P_PGRAPH, FO2_P_EXEC, FO2_P_EXECWAIT,
+    FO2_P_FLIPSTALL, FO2_P_GLDRAW, FO2_P_GLCLEAR, FO2_P_GLFLIP,
+    FO2_P_COUNT
+};
+extern int fo2_prof_on(void) __attribute__((weak));
+extern uint64_t fo2_prof_now(void) __attribute__((weak));
+extern void fo2_prof_add(int k, uint64_t ns) __attribute__((weak));
+
 /* Step trace for the Vita (vita_log writes each line unbuffered, so the last
  * [PB] line before a crash names the step). PBX_FIRST(n, ...) logs the first
  * n times its own call site runs. */
@@ -4866,6 +4878,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              * retired them, and D3D's two-entry flip queue was overwritten:
              * NFSU2's PersistDisplay then waited on a flip whose vblank had
              * gone by. */
+            uint64_t _fs0 = 0;
+            if (fo2_prof_on && fo2_prof_on() && fo2_prof_now
+                && s_gpu->flip_read == s_gpu->flip_write)
+                _fs0 = fo2_prof_now();
             ULONGLONG give_up = GetTickCount64() + 250;
             for (;;) {
                 flip_apply_retired();
@@ -4890,6 +4906,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 }
                 WaitForSingleObject(driver_event(), 1);
             }
+            if (_fs0 && fo2_prof_add)
+                fo2_prof_add(FO2_P_FLIPSTALL, fo2_prof_now() - _fs0);
         } else {
             /* The stall ends when the buffer being read is the one just
              * finished. Nothing reports retired flips, so that is now. */

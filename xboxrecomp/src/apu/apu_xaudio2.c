@@ -1,3 +1,6 @@
+#if defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
+#endif
 /**
  * XAudio2 Audio Output Backend
  *
@@ -323,11 +326,7 @@ void xa2_get_stats(Xa2Stats *out)
 #define SDLA_BLOCK_SAMPLES 256
 #define SDLA_BLOCK_BYTES   (SDLA_BLOCK_SAMPLES * SDLA_CHANNELS * (int)sizeof(int16_t))
 #define SDLA_MAX_SAMPLES   1024
-#ifdef __SWITCH__
-#define SDLA_DEFAULT_BLOCKS 12
-#else
-#define SDLA_DEFAULT_BLOCKS 8
-#endif
+#define SDLA_DEFAULT_BLOCKS 20
 
 static SDL_AudioDeviceID g_sdla_dev = 0;
 static int               g_sdla_target = SDLA_DEFAULT_BLOCKS;
@@ -362,7 +361,7 @@ int xa2_init(void)
     want.freq     = SDLA_SAMPLE_RATE;
     want.format   = AUDIO_S16SYS;
     want.channels = SDLA_CHANNELS;
-    want.samples  = 1024;
+    want.samples  = 2048;
     want.callback = NULL;       /* SDL_QueueAudio */
 
     /* No allowed changes: SDL converts if the device wants another format. */
@@ -506,19 +505,58 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     }
 
     n = num_samples * SDLA_CHANNELS;
-    for (i = 0; i < n; i++) {
-        int a = samples[i] < 0 ? -samples[i] : samples[i];
-        if (a >= 32767) g_sdla_stats.clipped++;
-        if (a > g_sdla_stats.peak) g_sdla_stats.peak = a;
-    }
     g_sdla_stats.samples += (uint64_t)num_samples;
+#if defined(__vita__)
+    {
+        static int s_aud_init = 0;
+        static int16_t s_aud_q[16][2048];
+        static int s_aud_len[16];
+        static volatile unsigned s_aud_r = 0, s_aud_w = 0;
+        static SceUID s_aud_sema = -1;
+        if (!s_aud_init) {
+            s_aud_init = 1;
+            s_aud_sema = sceKernelCreateSema("fo2_aud_sema", 0, 0, 16, NULL);
+            int worker(SceSize a, void *p2) {
+                (void)a; (void)p2;
+                int16_t out_b[2048];
+                for (;;) {
+                    sceKernelWaitSema(s_aud_sema, 1, NULL);
+                    unsigned r = s_aud_r;
+                    if (r == s_aud_w) continue;
+                    unsigned slot = r & 15u;
+                    int cnt = s_aud_len[slot];
+                    apu_output_safety(s_aud_q[slot], out_b, cnt);
+                    s_aud_r = r + 1u;
+                    if (g_sdla_dev)
+                        SDL_QueueAudio(g_sdla_dev, out_b, (Uint32)(cnt * sizeof(int16_t)));
+                }
+                return 0;
+            }
+            /* Pin to 4th core (CPU 3 = 0x08, CapUnlocker); fallback to all cores if 4th is locked */
+            SceUID tid = sceKernelCreateThread("fo2_audio_out", worker, 0x68, 0x4000, 0, 0x08, NULL);
+            if (tid < 0) tid = sceKernelCreateThread("fo2_audio_out", worker, 0x68, 0x4000, 0, 0, NULL);
+            if (tid >= 0) sceKernelStartThread(tid, 0, NULL);
+        }
+        unsigned w = s_aud_w;
+        if ((w - s_aud_r) < 15u && n <= 2048) {
+            unsigned slot = w & 15u;
+            memcpy(s_aud_q[slot], samples, (size_t)n * sizeof(int16_t));
+            s_aud_len[slot] = n;
+            s_aud_w = w + 1u;
+            sceKernelSignalSema(s_aud_sema, 1);
+        } else {
+            g_sdla_stats.dropped++;
+            return 0;
+        }
+    }
+#else
     apu_output_safety(samples, buf, n);
     dump_block(buf, num_samples);
-
     if (SDL_QueueAudio(g_sdla_dev, buf, (Uint32)(n * sizeof(int16_t))) != 0) {
         SDLA_STEP("SDL_QueueAudio failed: %s\n", SDL_GetError());
         return 0;
     }
+#endif
     SDLA_STEP("queued block %d\n", g_sdla_stats.submitted + 1);
 #if defined(__vita__)
     s_sdla_steps++;

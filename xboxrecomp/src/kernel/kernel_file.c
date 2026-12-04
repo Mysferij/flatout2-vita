@@ -1498,6 +1498,21 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     if (!s_dir_cs_init) { InitializeCriticalSection(&s_dir_cs); s_dir_cs_init = TRUE; }
     EnterCriticalSection(&s_dir_cs);
 
+#if defined(__vita__)
+    {
+        /* Skip redundant UDATA save-directory rescans after initial profile load */
+        static uint32_t s_udata_t0 = 0;
+        uint32_t now_ms = GetTickCount();
+        if (!s_udata_t0) s_udata_t0 = now_ms;
+        const char *hpath = w32_handle_path(FileHandle);
+        if (hpath && strstr(hpath, "UDATA") && (now_ms - s_udata_t0) > 12000u) {
+            LeaveCriticalSection(&s_dir_cs);
+            IoStatusBlock->Status = STATUS_NO_MORE_FILES;
+            IoStatusBlock->Information = 0;
+            return STATUS_NO_MORE_FILES;
+        }
+    }
+#endif
     /* Locate or create the per-handle enumeration context. */
     DIR_CONTEXT* ctx = NULL;
     for (int i = 0; i < MAX_DIR_CONTEXTS; i++)

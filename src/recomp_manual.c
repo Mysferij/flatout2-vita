@@ -33,6 +33,115 @@
 #define RECOMP_GENERATED_CODE
 #include "recomp_funcs.h"
 
+/* Debug spam is opt-in: set FO2X_LOG=1 (e.g. in fo2x_env.txt). Default off
+ * so normal play does no stderr/file logging from the hooks below. */
+static int fo2_dbg_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("FO2X_LOG");
+        v = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return v;
+}
+
+/* ── FO2X_LOG frame profiler ─────────────────────────────────
+ *
+ * Lightweight stage accounting for the 10-fps menu hunt. Every stage records
+ * how long it ran; fo2_prof_tick() (once per presented frame, from gl_flip)
+ * prints a single line every 3 s when FO2X_LOG=1. The buckets split a frame
+ * between:
+ *   fence     guest D3D_BlockOnTime (sub_00240240): waiting on the GPU fence
+ *   vblank    the vblank ISR (sub_00242AF0)
+ *   pgraph    the PGRAPH trap handler (sub_00243060), which queues flips
+ *   exec      nv2a_pb_scan, the pushbuffer executor (runs on the guest thread)
+ *   execwait  the executor blocked because the GL queue was full / 2 flips
+ *   flipstall FLIP_STALL waiting for the driver to retire a flip
+ *   gldraw/gldraw_clear/glflip  the GL backend's draw / clear / present
+ * The sum against frame time says whether the limit is guest logic, the
+ * executor, or the GPU/GL backpressure. Counters are atomic: the executor and
+ * the GL thread (RECOMP_GL_THREAD=1) can both add in a window.
+ * Declared weak in nv2a_pb_exec.c / nv2a_gl.c so those libraries still link
+ * on a host that does not pull in recomp_manual.c. */
+enum {
+    FO2_P_FENCE, FO2_P_VBLANK, FO2_P_PGRAPH, FO2_P_EXEC, FO2_P_EXECWAIT,
+    FO2_P_FLIPSTALL, FO2_P_GLDRAW, FO2_P_GLCLEAR, FO2_P_GLFLIP,
+    FO2_P_COUNT
+};
+static uint64_t s_prof_ns[FO2_P_COUNT];
+static uint32_t s_prof_cnt[FO2_P_COUNT];
+static uint32_t s_prof_frames;
+static uint64_t s_prof_last_ns;
+
+int fo2_prof_on(void)
+{
+    return fo2_dbg_on();
+}
+
+uint64_t fo2_prof_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void fo2_prof_add(int k, uint64_t ns)
+{
+    if ((unsigned)k >= FO2_P_COUNT)
+        return;
+    __atomic_fetch_add(&s_prof_ns[k], ns, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_prof_cnt[k], 1u, __ATOMIC_RELAXED);
+}
+
+void fo2_prof_tick(void)
+{
+    uint64_t now, win, ns[FO2_P_COUNT];
+    uint32_t cnt[FO2_P_COUNT], frames, i;
+
+    if (!fo2_prof_on())
+        return;
+    now = fo2_prof_now();
+    __atomic_fetch_add(&s_prof_frames, 1u, __ATOMIC_RELAXED);
+    if (!s_prof_last_ns) {
+        s_prof_last_ns = now;
+        return;
+    }
+    win = now - s_prof_last_ns;
+    if (win < 3000000000ull)
+        return;
+    frames = __atomic_exchange_n(&s_prof_frames, 0u, __ATOMIC_RELAXED);
+    for (i = 0; i < FO2_P_COUNT; i++) {
+        ns[i] = __atomic_exchange_n(&s_prof_ns[i], 0ull, __ATOMIC_RELAXED);
+        cnt[i] = __atomic_exchange_n(&s_prof_cnt[i], 0u, __ATOMIC_RELAXED);
+    }
+    {
+        double wms = (double)win / 1e6;
+        double per = frames ? wms / frames : 0.0;
+        double inv = frames ? 1.0 / frames : 0.0;
+        fprintf(stderr,
+                "[prof] %.2fs %u frames %.1f ms/frame | guest: fence %.1f vblank %.1f "
+                "pgraph %.1f ms | exec %.1f (waitGL %.1f) flipstall %.1f ms | "
+                "gl: draw %.1f clear %.1f flip %.1f ms\n",
+                wms / 1e3, frames, per,
+                ns[FO2_P_FENCE] * inv / 1e6, ns[FO2_P_VBLANK] * inv / 1e6,
+                ns[FO2_P_PGRAPH] * inv / 1e6,
+                ns[FO2_P_EXEC] * inv / 1e6, ns[FO2_P_EXECWAIT] * inv / 1e6,
+                ns[FO2_P_FLIPSTALL] * inv / 1e6,
+                ns[FO2_P_GLDRAW] * inv / 1e6, ns[FO2_P_GLCLEAR] * inv / 1e6,
+                ns[FO2_P_GLFLIP] * inv / 1e6);
+        fprintf(stderr,
+                "[prof]   calls/frame: fence %.1f exec %.1f flipstall %.1f "
+                "gldraw %.1f glflip %.1f\n",
+                frames ? (double)cnt[FO2_P_FENCE] / frames : 0.0,
+                frames ? (double)cnt[FO2_P_EXEC] / frames : 0.0,
+                frames ? (double)cnt[FO2_P_FLIPSTALL] / frames : 0.0,
+                frames ? (double)cnt[FO2_P_GLDRAW] / frames : 0.0,
+                frames ? (double)cnt[FO2_P_GLFLIP] / frames : 0.0);
+        fflush(stderr);
+    }
+    s_prof_last_ns = now;
+}
+
 /* ── ICALL trace ring buffer ───────────────────────────────── */
 
 /*
@@ -338,7 +447,7 @@ static uint32_t fo2_fence_seq(void)
 extern int xbox_gil_suspend(void);
 extern void xbox_gil_resume(int depth);
 
-void sub_00240240(void)
+static void sub_00240240_body(void)
 {
     static int exec = -1;
     uint32_t dev = MEM32(FO2_D3D_DEVICE_PTR);
@@ -432,6 +541,20 @@ void sub_00240240(void)
     esp += 4 + 8;                           /* return address, 2 stdcall args */
 }
 
+/* FO2X_LOG profiler: how long the guest spends waiting on the GPU fence. */
+void sub_00240240(void)
+{
+    uint64_t t0;
+
+    if (!fo2_prof_on()) {
+        sub_00240240_body();
+        return;
+    }
+    t0 = fo2_prof_now();
+    sub_00240240_body();
+    fo2_prof_add(FO2_P_FENCE, fo2_prof_now() - t0);
+}
+
 
 /* ── D3D interrupt handlers at DISPATCH_LEVEL ────────────────
  *
@@ -489,7 +612,7 @@ extern void nv2a_pb_flip_retired(unsigned n);
  * runtime's ack thread comes round. */
 extern void sub_00242AF0_gen(void);
 
-void sub_00242AF0(void)
+static void sub_00242AF0_body(void)
 {
     uint32_t blk = ecx;
     /* Read only once at DISPATCH: read before, a retire by the other
@@ -503,6 +626,20 @@ void sub_00242AF0(void)
     sub_00242AF0_gen();
     nv2a_pb_flip_retired(MEM32(blk + 0x1BC) - head);
     d3d_isr_leave(old);
+}
+
+/* FO2X_LOG profiler: the vblank ISR's cost. */
+void sub_00242AF0(void)
+{
+    uint64_t t0;
+
+    if (!fo2_prof_on()) {
+        sub_00242AF0_body();
+        return;
+    }
+    t0 = fo2_prof_now();
+    sub_00242AF0_body();
+    fo2_prof_add(FO2_P_VBLANK, fo2_prof_now() - t0);
 }
 
 /* PGRAPH handler, thiscall, ecx = the device's hardware block (+0 =
@@ -539,7 +676,7 @@ static int fps_cap_30(void)
 extern void nv2a_pb_trap_unlock(void);
 extern void nv2a_pb_trap_taken(void);
 
-void sub_00243060(void)
+static void sub_00243060_body(void)
 {
     volatile uint32_t *nv = (volatile uint32_t *)XBOX_PTR(0xFD000000u);
     uint32_t blk = ecx;
@@ -564,6 +701,20 @@ void sub_00243060(void)
         nv2a_pb_trap_taken();
     nv2a_pb_trap_unlock();
     d3d_isr_leave(old);
+}
+
+/* FO2X_LOG profiler: the PGRAPH trap handler (flip queueing) cost. */
+void sub_00243060(void)
+{
+    uint64_t t0;
+
+    if (!fo2_prof_on()) {
+        sub_00243060_body();
+        return;
+    }
+    t0 = fo2_prof_now();
+    sub_00243060_body();
+    fo2_prof_add(FO2_P_PGRAPH, fo2_prof_now() - t0);
 }
 
 /* ── Float to integer, sub_00218FD4 (_ftol2) ──────────────────
@@ -593,6 +744,16 @@ static inline int64_t ftol_fist(double x, uint16_t cw)
 
 static inline void ftol2_native(double x, uint32_t *peax, uint32_t *pedx, uint32_t *pecx)
 {
+#if defined(__vita__)
+    /* Fast hardware ARM VFP path for 32-bit range (eliminates __aeabi_d2lz / __aeabi_l2d) */
+    if (__builtin_expect(((g_fp_control_word >> 10) & 3u) == 0 && x > -2147483520.0 && x < 2147483520.0, 1)) {
+        int32_t r32 = (int32_t)x;
+        *peax = (uint32_t)r32;
+        *pedx = (uint32_t)(r32 >> 31);
+        *pecx = 0x7FFFFFFFu;
+        return;
+    }
+#endif
     int64_t r = ftol_fist(x, g_fp_control_word);
     uint32_t lo = (uint32_t)r, hi = (uint32_t)((uint64_t)r >> 32), d;
     float fx = (float)x, fd;
@@ -1168,6 +1329,562 @@ void sub_000E0090(void)
  *       g_eax = result;
  *   }
  */
+
+/* -- Native rewrites of the hot menu ICALL targets ----------------------
+ *
+ * These replace the lifted bodies of the functions the ICALL profiler showed
+ * dominating the menu. Each keeps the exact guest ABI (ecx = this, stack
+ * arguments, the final esp delta) but holds the guest register file in one
+ * local pointer instead of going through _rr (a pthread_getspecific call on
+ * every g_* access on the Vita), drops the flag emulation and the
+ * RECOMP_PREEMPT polls, and calls the remaining lifted helpers directly.
+ *
+ * Callee-saved r_ebx/r_esi/r_edi/r_ebp are never written here: the helpers
+ * preserve them, so the caller's values survive exactly as in the lifted
+ * code. Only the volatile registers and r_esp are updated.
+ */
+
+static void fo2_icall(RecompRegs *R, uint32_t target)
+{
+    recomp_func_t fn = recomp_lookup_manual(target);
+    if (!fn) fn = recomp_lookup(target);
+    if (!fn) fn = recomp_lookup_kernel(target);
+    if (fn) { fn(); return; }
+    R->r_esp += 4;
+    R->r_eax = 0;
+}
+
+/* sub_00201A30: thiscall, 1 stack arg, ret 4 */
+void fo2_native_sub_00201A30(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t E = R->r_esp;
+    uint32_t F = E - 8;                 /* push esi, push edi */
+    uint32_t sp;
+    uint32_t l_esi = R->r_ecx;
+    uint32_t l_edi = MEM32(E + 4);
+
+    sp = F;
+    sp -= 4; MEM32(sp) = l_edi;
+    sp -= 4; MEM32(sp) = 0x00201A3E;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(MEM32(l_esi) + 0x5C));
+    sp = F;
+
+    if (R->r_eax != 0 && MEM32(l_esi + 0x148) != 0) {
+        sp = F;
+        sp -= 4; MEM32(sp) = 0x3F800000;
+        sp -= 4; MEM32(sp) = 0x3F800000;
+        sp -= 4; MEM32(sp) = 1;
+        sp -= 4; MEM32(sp) = 0;
+        sp -= 4; MEM32(sp) = l_esi;
+        sp -= 4; MEM32(sp) = 0x00201A60;
+        R->r_esp = sp; R->r_ecx = MEM32(l_esi + 0x148);
+        sub_001F52F0();
+        sp = F;
+    }
+
+    sp = F;
+    sp -= 4; MEM32(sp) = l_edi;
+    sp -= 4; MEM32(sp) = 0x00201A68;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_00200310();
+
+    R->r_esp = E + 8;
+}
+
+/* sub_001F3750: thiscall, 1 stack arg, ret 4 */
+void fo2_native_sub_001F3750(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t E = R->r_esp;
+    uint32_t F = E - 8;
+    uint32_t sp;
+    uint32_t l_esi = R->r_ecx;
+    uint32_t l_edi = MEM32(E + 4);
+
+    sp = F;
+    sp -= 4; MEM32(sp) = l_edi;
+    sp -= 4; MEM32(sp) = 0x001F375E;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_00200210();
+    sp = F;
+
+    if (R->r_eax != 0) {
+        sp = F;
+        sp -= 4; MEM32(sp) = 0x001F3769;
+        R->r_esp = sp; R->r_ecx = l_esi;
+        sub_001F2700();
+        sp = F;
+    }
+
+    sp = F;
+    sp -= 4; MEM32(sp) = l_edi;
+    sp -= 4; MEM32(sp) = 0x001F3771;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_00200310();
+
+    R->r_esp = E + 8;
+}
+
+/* sub_001B7380: cdecl, no args, ret */
+void fo2_native_sub_001B7380(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t E = R->r_esp;
+    uint32_t v;
+
+    if (MEM32(0x429588) != 0) {
+        R->r_esp = E - 4; MEM32(E - 4) = 0x001B738E;
+        sub_001B7260();
+        R->r_esp = E;
+    }
+    v = MEM32(0x429DAC) - 1;
+    MEM32(0x429DAC) = v;
+    if (v == 0) {
+        MEM32(0x429DB0) = 0;
+        MEM32(0x429DA4) = 1;
+    }
+    R->r_esp = E + 4;
+}
+
+/* sub_0020C140: thiscall, 1 stack arg, ret 4 */
+void fo2_native_sub_0020C140(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t E = R->r_esp;
+    uint32_t F = E - 0x2C;
+    uint32_t sp;
+    uint32_t l_esi = R->r_ecx;
+    uint32_t l_ebx = MEM32(E + 4);
+    uint32_t d, hi, conv, vt, p, a1, a2, a3, a4, a5;
+    double sc;
+    int nt;
+
+    /* prologue: sub esp,0x24; push ebx; push esi; push ebx; call 00200210 */
+    sp = F - 4;                         /* ebx save */
+    sp -= 4;                            /* esi save */
+    sp -= 4; MEM32(sp) = l_ebx;         /* arg */
+    sp -= 4; MEM32(sp) = 0x0020C151;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_00200210();
+    sp = F;
+
+    if (R->r_eax == 0) goto loc399;
+
+    if (MEM32(l_esi + 0x148) != 0) {
+        sp = F;
+        sp -= 4; MEM32(sp) = 0x3F800000;
+        sp -= 4; MEM32(sp) = 0x3F800000;
+        sp -= 4; MEM32(sp) = 1;
+        sp -= 4; MEM32(sp) = l_esi + 0xC8;
+        sp -= 4; MEM32(sp) = l_esi;
+        sp -= 4; MEM32(sp) = 0x0020C17C;
+        R->r_esp = sp; R->r_ecx = MEM32(l_esi + 0x148);
+        sub_001F52F0();
+        sp = F;
+        goto loc37B;
+    }
+
+loc181:
+    vt = MEM32(l_esi);
+    sp = F;
+    sp -= 4; MEM32(sp) = 0x10;
+    sp -= 4; MEM32(sp) = 0x0020C18D;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(vt + 0xD4));
+    sp = F;
+    if (R->r_eax == 0) goto loc37B;
+
+    /* loc195: sub_001F5B20(ecx = F + 0x18) */
+    sp = F;
+    sp -= 4; MEM32(sp) = 0x0020C19E;
+    R->r_esp = sp; R->r_ecx = F + 0x18;
+    sub_001F5B20();
+    sp = F;
+
+    /* loc19E: vtable[0xC](this, F+8) */
+    vt = MEM32(l_esi);
+    sp = F;
+    sp -= 4; MEM32(sp) = F + 8;
+    sp -= 4; MEM32(sp) = 0x0020C1AA;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(vt + 0xC));
+    sp = F;
+
+    /* loc1AA: copy two floats, then vtable[0x14](this, F+8) */
+    p = R->r_eax;
+    MEMF(F + 0x1C) = MEMF(p);
+    vt = MEM32(l_esi);
+    MEMF(F + 0x20) = MEMF(p + 4);
+    sp = F;
+    sp -= 4; MEM32(sp) = F + 8;
+    sp -= 4; MEM32(sp) = 0x0020C1CB;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(vt + 0x14));
+    sp = F;
+
+    /* loc1CB: copy two floats, then vtable[0xD4](this, 0x80) */
+    p = R->r_eax;
+    MEMF(F + 0x24) = MEMF(p);
+    vt = MEM32(l_esi);
+    MEMF(F + 0x28) = MEMF(p + 4);
+    sp = F;
+    sp -= 4; MEM32(sp) = 0x80;
+    sp -= 4; MEM32(sp) = 0x0020C1EF;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(vt + 0xD4));
+    sp = F;
+    if (R->r_eax == 0) goto loc35E;
+
+    /* loc1F7: sub_00011070(ptr=F+8, 4, 4, 0x191E0); ret 16 leaves edi save */
+    sp = F;
+    sp -= 4;                            /* edi save slot */
+    sp -= 4; MEM32(sp) = 0x191E0;
+    sp -= 4; MEM32(sp) = 4;
+    sp -= 4; MEM32(sp) = 4;
+    sp -= 4; MEM32(sp) = F + 8;
+    sp -= 4; MEM32(sp) = 0x0020C20B;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_00011070();
+    sp = R->r_esp;                      /* F - 4 */
+
+    /* loc20B: colour source dwords */
+    MEM32(F + 8)   = MEM32(l_esi + 0xD0);
+    MEM32(F + 0xC) = MEM32(l_esi + 0xD4);
+    MEM32(F + 0x14) = MEM32(l_esi + 0xDC);
+    MEM32(F + 0x10) = MEM32(l_esi + 0xD8);
+
+    /* getter + component at off 0xC */
+    vt = MEM32(l_esi);
+    sp = F - 4;
+    sp -= 4; MEM32(sp) = 0x0020C23D;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(vt + 0xB4));
+    sp = R->r_esp;
+    d = MEM32(sp + 0xC);
+    hi = d >> 24;
+    MEM32(sp + 0x34) = hi;
+    sc = R->r_fp_stack[R->r_fp_top];
+    nt = (R->r_fp_top + 7) & 7;
+    R->r_fp_stack[nt] = (double)(int32_t)hi * sc;
+    R->r_fp_top = nt;
+    sp -= 4; MEM32(sp) = 0x0020C25F;
+    R->r_esp = sp;
+    sub_00218FD4();
+    sp = R->r_esp;
+    R->r_fp_top = (R->r_fp_top + 1) & 7;
+    conv = (R->r_eax << 24) | (d & 0xFFFFFFu);
+    MEM32(sp + 0xC) = conv;
+
+    /* getter + component at off 0x10 */
+    vt = MEM32(l_esi);
+    sp -= 4; MEM32(sp) = 0x0020C27A;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(vt + 0xB4));
+    sp = R->r_esp;
+    d = MEM32(sp + 0x10);
+    hi = d >> 24;
+    MEM32(sp + 0x34) = hi;
+    sc = R->r_fp_stack[R->r_fp_top];
+    nt = (R->r_fp_top + 7) & 7;
+    R->r_fp_stack[nt] = (double)(int32_t)hi * sc;
+    R->r_fp_top = nt;
+    sp -= 4; MEM32(sp) = 0x0020C29C;
+    R->r_esp = sp;
+    sub_00218FD4();
+    sp = R->r_esp;
+    R->r_fp_top = (R->r_fp_top + 1) & 7;
+    conv = (R->r_eax << 24) | (d & 0xFFFFFFu);
+    MEM32(sp + 0x10) = conv;
+
+    /* getter + component at off 0x14 */
+    vt = MEM32(l_esi);
+    sp -= 4; MEM32(sp) = 0x0020C2B7;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(vt + 0xB4));
+    sp = R->r_esp;
+    d = MEM32(sp + 0x14);
+    hi = d >> 24;
+    MEM32(sp + 0x34) = hi;
+    sc = R->r_fp_stack[R->r_fp_top];
+    nt = (R->r_fp_top + 7) & 7;
+    R->r_fp_stack[nt] = (double)(int32_t)hi * sc;
+    R->r_fp_top = nt;
+    sp -= 4; MEM32(sp) = 0x0020C2D9;
+    R->r_esp = sp;
+    sub_00218FD4();
+    sp = R->r_esp;
+    R->r_fp_top = (R->r_fp_top + 1) & 7;
+    conv = (R->r_eax << 24) | (d & 0xFFFFFFu);
+    MEM32(sp + 0x14) = conv;
+
+    /* getter + component at off 0x18 */
+    vt = MEM32(l_esi);
+    sp -= 4; MEM32(sp) = 0x0020C2F4;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(vt + 0xB4));
+    sp = R->r_esp;
+    d = MEM32(sp + 0x18);
+    hi = d >> 24;
+    MEM32(sp + 0x34) = hi;
+    sc = R->r_fp_stack[R->r_fp_top];
+    nt = (R->r_fp_top + 7) & 7;
+    R->r_fp_stack[nt] = (double)(int32_t)hi * sc;
+    R->r_fp_top = nt;
+    sp -= 4; MEM32(sp) = 0x0020C316;
+    R->r_esp = sp;
+    sub_00218FD4();
+    sp = R->r_esp;
+    R->r_fp_top = (R->r_fp_top + 1) & 7;
+    conv = (R->r_eax << 24) | (d & 0xFFFFFFu);
+    MEM32(sp + 0x18) = conv;
+
+    /* loc2F4 tail: five pointers for sub_001F4C80 (cdecl, caller cleans) */
+    sp = F - 4;
+    a5 = sp + 0x18;                     /* F + 0x14 */
+    sp -= 4; MEM32(sp) = a5;
+    a4 = sp + 0x18;                     /* F + 0x10 */
+    sp -= 4; MEM32(sp) = a4;
+    MEM32(sp + 0x20) = conv;            /* F + 0x14 = converted component */
+    a3 = sp + 0x18;                     /* F + 0xC */
+    sp -= 4; MEM32(sp) = a3;
+    a2 = sp + 0x18;                     /* F + 8 */
+    sp -= 4; MEM32(sp) = a2;
+    a1 = sp + 0x2C;                     /* F + 0x18 */
+    sp -= 4; MEM32(sp) = a1;
+    sp -= 4; MEM32(sp) = 0x0020C345;
+    R->r_esp = sp; R->r_ecx = a5;
+    sub_001F4C80();
+    sp = R->r_esp;                      /* F - 0x18 */
+    sp += 0x14;                         /* F - 4 */
+
+    /* loc345: sub_000110A0(0x1ECF60, 4, 4, F+8) stdcall ret 16 */
+    sp -= 4; MEM32(sp) = 0x1ECF60;
+    sp -= 4; MEM32(sp) = 4;
+    sp -= 4; MEM32(sp) = 4;
+    a4 = sp + 0x18;                     /* F + 8 */
+    sp -= 4; MEM32(sp) = a4;
+    sp -= 4; MEM32(sp) = 0x0020C35B;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_000110A0();
+    sp = R->r_esp;                      /* F - 4 */
+    sp += 4;                            /* pop edi save -> F */
+    goto loc372;
+
+loc35E:
+    /* else path: sub_001F4B80(this+C8, F+0x18) cdecl 2 args */
+    sp = F;
+    sp -= 4; MEM32(sp) = l_esi + 0xC8;
+    a2 = sp + 0x1C;                     /* F + 0x18 */
+    sp -= 4; MEM32(sp) = a2;
+    sp -= 4; MEM32(sp) = 0x0020C36F;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_001F4B80();
+    sp = R->r_esp;                      /* F - 8 */
+    sp += 8;                            /* F */
+
+loc372:
+    sp = F;
+    sp -= 4; MEM32(sp) = 0x0020C37B;
+    R->r_esp = sp; R->r_ecx = F + 0x18;
+    sub_001F5B80();
+    sp = F;
+
+loc37B:
+    if (MEM32(l_esi + 0x14C) != 0) {
+        sp = F;
+        sp -= 4; MEM32(sp) = 0x3F800000;
+        sp -= 4; MEM32(sp) = 0x3F800000;
+        sp -= 4; MEM32(sp) = 1;
+        sp -= 4; MEM32(sp) = 0;
+        sp -= 4; MEM32(sp) = l_esi;
+        sp -= 4; MEM32(sp) = 0x0020C399;
+        R->r_esp = sp; R->r_ecx = MEM32(l_esi + 0x14C);
+        sub_001F52F0();
+        sp = F;
+    }
+
+loc399:
+    sp = F;
+    sp -= 4; MEM32(sp) = l_ebx;
+    sp -= 4; MEM32(sp) = 0x0020C3A1;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_00200310();
+
+    R->r_esp = E + 8;
+}
+
+/* sub_0020E1D0: thiscall, 1 stack arg, ret 4 */
+void fo2_native_sub_0020E1D0(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t E = R->r_esp;
+    uint32_t F = E - 0x60;
+    uint32_t sp;
+    uint32_t l_esi = R->r_ecx;
+    uint32_t l_edi = MEM32(E + 4);
+    uint32_t l_ebx;
+    uint32_t vt, p, p2, l_edx, l_ecx, t_edi, eaxC8, eax2, eax3;
+    float c0, c1, x1, x2, x3, x4, xf;
+
+    /* prologue: sub esp,0x58; push esi; push edi; edi=[esp+0x64]; push edi */
+    sp = E - 0x58;
+    sp -= 4;                            /* push esi save */
+    sp -= 4;                            /* push edi save */
+    l_edi = MEM32(sp + 0x64);           /* = E + 4 */
+    sp -= 4; MEM32(sp) = l_edi;
+    sp -= 4; MEM32(sp) = 0x0020E1E1;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_00200210();
+    sp = F;
+    if (R->r_eax == 0) goto loc366;
+    if (MEM32(l_esi + 0x148) == 0) goto loc366;
+
+    /* loc1F7: push ebx; sub_001F5B20(l_ecx = F + 0x14) */
+    sp = F;
+    sp -= 4;                            /* ebx save */
+    l_ecx = sp + 0x18;                    /* F + 0x14 */
+    sp -= 4; MEM32(sp) = 0x0020E201;
+    R->r_esp = sp; R->r_ecx = l_ecx;
+    sub_001F5B20();
+    sp = R->r_esp;                      /* F - 4 */
+
+    /* loc201: vtable[0xC](this, F+0xC) */
+    vt = MEM32(l_esi);
+    l_ecx = sp + 0x10;                    /* F + 0xC */
+    sp -= 4; MEM32(sp) = l_ecx;
+    sp -= 4; MEM32(sp) = 0x0020E20D;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    fo2_icall(R, MEM32(vt + 0xC));
+    sp = R->r_esp;                      /* F - 4 */
+
+    /* loc20D: copy two floats, then vtable[0x14](this, F+0xC) */
+    p = R->r_eax;
+    MEMF(sp + 0x1C) = MEMF(p);          /* F + 0x18 */
+    vt = MEM32(l_esi);
+    {
+        uint32_t arg = sp + 0x10;       /* F + 0xC */
+        sp -= 4; MEM32(sp) = arg;       /* F - 8 */
+        MEMF(sp + 0x24) = MEMF(p + 4);  /* F + 0x1C */
+        sp -= 4; MEM32(sp) = 0x0020E22E;
+        R->r_esp = sp; R->r_ecx = l_esi;
+        fo2_icall(R, MEM32(vt + 0x14));
+        sp = R->r_esp;                  /* F - 4 */
+    }
+
+    /* loc22E */
+    p2 = R->r_eax;
+    c0 = MEMF(0x32DDB8);
+    l_edx = MEM32(l_esi + 0x14C);
+    l_ecx = MEM32(l_esi + 0x148);
+    MEMF(sp + 0x24) = MEMF(p2);         /* F + 0x20 = p2[0] */
+    x3 = MEMF(p2 + 4);                  /* p2[1] */
+    eaxC8 = MEM32(l_esi + 0xC8);
+    x1 = c0 * MEMF(sp + 0x1C);          /* F + 0x18 */
+    MEMF(sp + 0x1C) = x1;
+    c1 = MEMF(0x32DDBC);
+    x4 = c1 * MEMF(sp + 0x20);          /* F + 0x1C */
+    MEMF(sp + 0x20) = x4;
+    x4 = c0 * MEMF(p2);
+    x2 = c1 * x3;
+    sp -= 4; MEM32(sp) = l_edx;           /* F - 8 */
+    l_ebx = l_esi + 0xC8;
+    MEMF(sp + 0x2C) = x2;               /* F + 0x24 */
+    x2 = MEMF(l_esi + 0xB8);
+    sp -= 4; MEM32(sp) = eaxC8;         /* F - 0xC */
+    x2 = x2 * c1;
+    x1 = MEMF(l_esi + 0xB8);
+    sp -= 8;                            /* F - 0x14 */
+    MEMF(sp + 0x34) = x4;               /* F + 0x20 */
+    t_edi = MEM32(l_ecx + 0x10);
+    MEMF(sp + 4) = x2;                  /* F - 0x10 */
+    x1 = x1 * c0;
+    MEMF(sp) = x1;                      /* F - 0x14 */
+    sp -= 4; MEM32(sp) = t_edi;         /* F - 0x18 */
+    l_ecx = sp + 0x40;                    /* F + 0x28 */
+    sp -= 4; MEM32(sp) = 0x0020E2D2;
+    R->r_esp = sp; R->r_ecx = l_ecx;
+    sub_00065030();
+    sp = R->r_esp;                      /* F - 4 */
+
+    /* loc2D2 */
+    if ((uint32_t)MEM32(l_esi + 0x20) < 8u) eax2 = l_esi + 0xC;
+    else eax2 = MEM32(l_esi + 0xC);
+    sp -= 4; MEM32(sp) = eax2;          /* F - 8 */
+    sp -= 4; MEM32(sp) = t_edi;         /* F - 0xC */
+    sp -= 4; MEM32(sp) = 0x0020E2E7;
+    R->r_esp = sp;
+    sub_001E11E0();
+    sp = R->r_esp;                      /* F - 0xC */
+
+    /* loc2E7 */
+    MEMF(sp + 0x2C) = (float)R->r_fp_stack[R->r_fp_top];  /* F + 0x20 */
+    R->r_fp_top = (R->r_fp_top + 1) & 7;
+    l_ecx = MEM32(l_esi + 0x148);
+    l_edx = MEM32(l_ecx + 0x7C);
+    sp += 8;                            /* F - 4 */
+    sp -= 4; MEM32(sp) = l_ebx;         /* F - 8 */
+    MEM32(sp + 0x10) = l_edx;             /* F + 8 */
+    sp -= 4; MEM32(sp) = 0x0020E301;
+    R->r_esp = sp;
+    sub_001F3BD0();
+    sp = R->r_esp;                      /* F - 4 */
+
+    /* loc301 */
+    sp += 4;                            /* pop ebx save -> F */
+    if ((uint32_t)MEM32(l_esi + 0x20) < 8u) eax3 = l_esi + 0xC;
+    else eax3 = MEM32(l_esi + 0xC);
+
+    /* loc310 */
+    xf = MEMF(l_esi + 0xBC) * MEMF(0x32DDB8);
+    sp = F;
+    sp -= 4; MEM32(sp) = 0;             /* reserved float slot */
+    MEMF(sp) = xf;
+    sp -= 4; MEM32(sp) = MEM32(l_esi + 0xB8);
+    sp -= 4; MEM32(sp) = 0;
+    eax2 = sp + 0x20;                   /* F + 0x14 */
+    sp -= 4; MEM32(sp) = eax2;
+    sp -= 4; MEM32(sp) = eax3;
+    sp -= 4; MEM32(sp) = 0x0020E340;
+    R->r_esp = sp; R->r_ecx = MEM32(l_esi + 0x148);
+    sub_001F4730();
+    sp = R->r_esp;                      /* F */
+
+    /* loc340 */
+    l_ecx = MEM32(l_esi + 0x148);
+    eax2 = sp + 8;                      /* F + 8 */
+    sp -= 4; MEM32(sp) = eax2;
+    sp -= 4; MEM32(sp) = 0x0020E350;
+    R->r_esp = sp; R->r_ecx = l_ecx;
+    sub_001F3BD0();
+    sp = R->r_esp;                      /* F */
+
+    /* loc350 */
+    sp -= 4; MEM32(sp) = 0x0020E359;
+    R->r_esp = sp; R->r_ecx = F + 0x28;
+    sub_000650D0();
+    sp = R->r_esp;                      /* F */
+
+    /* loc359 */
+    sp -= 4; MEM32(sp) = 0x0020E362;
+    R->r_esp = sp; R->r_ecx = F + 0x14;
+    sub_001F5B80();
+    sp = R->r_esp;                      /* F */
+
+    /* loc362 */
+    l_edi = MEM32(sp + 0x64);           /* = E + 4 */
+
+loc366:
+    sp = F;
+    sp -= 4; MEM32(sp) = l_edi;
+    sp -= 4; MEM32(sp) = 0x0020E36E;
+    R->r_esp = sp; R->r_ecx = l_esi;
+    sub_00200310();
+
+    R->r_esp = E + 8;
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     /*
@@ -1177,6 +1894,13 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
      * if (xbox_va == 0x00067890) return stub_00067890;
      * if (xbox_va == 0x000ABCDE) return fixed_sub_000ABCDE;
      */
+
+    /* Native rewrites of the menu's hottest indirect-call targets. */
+    if (xbox_va == 0x00201A30u) return (recomp_func_t)fo2_native_sub_00201A30;
+    if (xbox_va == 0x001F3750u) return (recomp_func_t)fo2_native_sub_001F3750;
+    if (xbox_va == 0x001B7380u) return (recomp_func_t)fo2_native_sub_001B7380;
+    if (xbox_va == 0x0020C140u) return (recomp_func_t)fo2_native_sub_0020C140;
+    if (xbox_va == 0x0020E1D0u) return (recomp_func_t)fo2_native_sub_0020E1D0;
 
 #if defined(__vita__)
     /* Vita: XAPI controller hooks (see the end of this file). The USB/OHCI
@@ -1364,6 +2088,76 @@ volatile int16_t  g_vita_sdl_axes[4] = { 0, 0, 0, 0 };
 #include <psp2/kernel/threadmgr.h>
 static volatile uint32_t s_bg_btns = 0u;
 static volatile uint8_t  s_bg_lx = 128u, s_bg_ly = 128u, s_bg_rx = 128u, s_bg_ry = 128u;
+#if defined(__vita__)
+/* ── Zero-overhead 2ms background guest stack sampler (runs in fo2_bg_pad_worker) ── */
+#define HOT_SLOTS 128
+static struct {
+    uint32_t addr;
+    uint32_t hits;
+} g_hot_tbl[HOT_SLOTS];
+static uint32_t g_hot_samples = 0;
+static uint64_t g_hot_last_us = 0;
+static uint64_t g_hot_win_us  = 0;
+
+static volatile uint32_t *g_main_esp_ptr = NULL;
+static void vita_sample_guest_stack(void)
+{
+    uint64_t now = sceKernelGetSystemTimeWide();
+    if (g_hot_win_us == 0) {
+        g_hot_win_us = now;
+        g_hot_last_us = now;
+        return;
+    }
+    if ((now - g_hot_last_us) >= 2000ULL) {
+        g_hot_last_us = now;
+        g_hot_samples++;
+        uint32_t sp = g_main_esp_ptr ? *g_main_esp_ptr : 0u;
+        if (sp >= 0x00100000u && sp < 0x03FFFC00u) {
+            int found = 0;
+            for (uint32_t off = 0; off < 160u && found < 8; off += 4u) {
+                uint32_t v = MEM32(sp + off);
+                if (v >= 0x00011000u && v < 0x00310000u) {
+                    found++;
+                    uint32_t h = (v >> 2) % HOT_SLOTS;
+                    for (int k = 0; k < HOT_SLOTS; k++) {
+                        uint32_t idx = (h + k) % HOT_SLOTS;
+                        if (g_hot_tbl[idx].addr == v || g_hot_tbl[idx].addr == 0) {
+                            g_hot_tbl[idx].addr = v;
+                            g_hot_tbl[idx].hits++;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ((now - g_hot_win_us) >= 3000000ULL && g_hot_samples > 0) {
+        int top[5] = { -1, -1, -1, -1, -1 };
+        for (int i = 0; i < HOT_SLOTS; i++) {
+            if (g_hot_tbl[i].hits == 0) continue;
+            for (int j = 0; j < 5; j++) {
+                if (top[j] < 0 || g_hot_tbl[i].hits > g_hot_tbl[top[j]].hits) {
+                    for (int m = 4; m > j; m--) top[m] = top[m - 1];
+                    top[j] = i;
+                    break;
+                }
+            }
+        }
+        fprintf(stderr, "[HOT_STACK] win=%ums samples=%u top5:",
+                (unsigned)((now - g_hot_win_us) / 1000ULL), (unsigned)g_hot_samples);
+        for (int j = 0; j < 5 && top[j] >= 0; j++) {
+            unsigned pct = (g_hot_tbl[top[j]].hits * 100u) / g_hot_samples;
+            fprintf(stderr, " 0x%08X(%u%%)", (unsigned)g_hot_tbl[top[j]].addr, pct);
+        }
+        fprintf(stderr, "\n");
+        fflush(stderr);
+        memset(g_hot_tbl, 0, sizeof(g_hot_tbl));
+        g_hot_samples = 0;
+        g_hot_win_us = now;
+    }
+}
+#endif
+
 static int fo2_bg_pad_worker(SceSize args, void *argp)
 {
     (void)args; (void)argp;
@@ -1381,6 +2175,7 @@ static int fo2_bg_pad_worker(SceSize args, void *argp)
             btn |= b.buttons;
         }
         s_bg_btns = btn;
+        vita_sample_guest_stack();
         sceKernelDelayThread(8000);
     }
     return 0;
@@ -1399,8 +2194,11 @@ static void fo2_vita_report(uint8_t out[20])
     if (!sampling_set) {
         int rc_m1 = sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
         int rc_m2 = sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
-        fprintf(stderr, "[VITA_PAD] SamplingMode -> %d, Ext -> %d\n", rc_m1, rc_m2);
-        fflush(stderr);
+        if (fo2_dbg_on()) {
+            fprintf(stderr, "[VITA_PAD] SamplingMode -> %d, Ext -> %d\n", rc_m1, rc_m2);
+            fflush(stderr);
+        }
+        (void)rc_m2;
         sampling_set = 1;
     }
     static int s_bg_started = 0;
@@ -1461,7 +2259,7 @@ static void fo2_vita_report(uint8_t out[20])
     {
         static unsigned s_rep_n = 0;
         s_rep_n++;
-        if (s_rep_n == 10u || (s_rep_n % 120u) == 0u) {
+        if (fo2_dbg_on() && (s_rep_n == 10u || (s_rep_n % 120u) == 0u)) {
             fprintf(stderr, "[VITA_PAD] rep #%u rc=%d raw1=0x%08X dig=0x%04X\n",
                     s_rep_n, rc_ctrl, (unsigned)pad.buttons, (unsigned)dig);
             fflush(stderr);
@@ -1497,7 +2295,7 @@ void sub_001EB940(void)
     static unsigned s_in940 = 0;
     uint32_t self = g_ecx;
     s_in940++;
-    if (s_in940 == 1u || s_in940 == 60u) {
+    if (fo2_dbg_on() && (s_in940 == 1u || s_in940 == 60u)) {
         fprintf(stderr, "[VITA_XINPUT] sub_001EB940 #%u self=0x%08X port=%u hdev=0x%08X mask=0x%08X\n",
                 s_in940, (unsigned)self, (unsigned)MEM32(self + 0x140u),
                 (unsigned)MEM32(self + 0x99Cu), (unsigned)MEM32(g_esp + 8u));
@@ -1511,7 +2309,7 @@ void sub_001EB940(void)
     sub_001EB940_gen();
 }
 
-static uint16_t g_vita_cur_btn = 0u;
+uint16_t g_vita_cur_btn = 0u;
 static uint16_t g_vita_edge_btn = 0u;
 
 static void fo2_vita_sync_pad_slots(uint32_t self, uint32_t arg_idx)
@@ -1581,6 +2379,8 @@ void fo2_vita_state_probe(void)
     static unsigned frames, lines;
     uint32_t obj, st, flag;
 
+    if (!fo2_dbg_on())
+        return;
     frames++;
     if (lines >= 80u)
         return;
@@ -1628,7 +2428,7 @@ void fo2_vita_frame_tick(void)
     if (wbtn & 0x0002u) cur |= (1u << 11); /* 11: Down */
     if (wbtn & 0x0004u) cur |= (1u << 12); /* 12: Left */
     if (wbtn & 0x0008u) cur |= (1u << 13); /* 13: Right */
-    if (cur != s_prev_frame_btn) {
+    if (fo2_dbg_on() && cur != s_prev_frame_btn) {
         fprintf(stderr, "[VITA_FRAME_PAD] cur=0x%04X (ctrl0=0x%08X)\n", (unsigned)cur, (unsigned)s_ctrl_objs[0]);
         if (cur != 0u) {
             fprintf(stderr, "[VITA_STACK]");
@@ -1693,7 +2493,7 @@ void sub_001AF170(void)
     static unsigned s_txt_cnt = 0u;
     static uint32_t s_seen[64];
     uint32_t cstr_obj = g_ecx;
-    if (s_txt_cnt < 50u && cstr_obj >= 0x00100000u && cstr_obj < 0x04000000u) {
+    if (__builtin_expect(fo2_dbg_on(), 0) && s_txt_cnt < 50u && cstr_obj >= 0x00100000u && cstr_obj < 0x04000000u) {
         uint32_t ptr = MEM32(cstr_obj);
         if (ptr >= 0x00100000u && ptr < 0x04000000u) {
             int dup = 0;
@@ -1710,7 +2510,7 @@ void sub_001AF170(void)
                     else if (c0 >= 32u && c0 < 127u) { buf[j++] = (char)c0; if (c1 >= 32u && c1 < 127u) buf[j++] = (char)c1; }
                 }
                 buf[j] = '\0';
-                if (j > 0u) {
+                if (fo2_dbg_on() && j > 0u) {
                     fprintf(stderr, "[VITA_TEXT] #%u @0x%08X: %s\n", s_txt_cnt, (unsigned)ptr, buf);
                     fflush(stderr);
                 }
@@ -1743,11 +2543,11 @@ static void fo2_vita_consume_slot_edge(uint32_t self, uint32_t arg, uint32_t *pe
             /* Instant response on press, even if game didn't set edge on this exact poll */
             g_slot_was_held[arg] = 1u;
             g_slot_hold_since[arg] = now;
-            g_slot_gate_until[arg] = now + 260000ULL;
+            g_slot_gate_until[arg] = now + 170000ULL;
             *peax = (*peax & ~0xFFu) | 1u;
         } else if (now >= g_slot_gate_until[arg]) {
             /* Smooth auto-repeat every 110ms while held */
-            g_slot_gate_until[arg] = now + 110000ULL;
+            g_slot_gate_until[arg] = now + 75000ULL;
             *peax = (*peax & ~0xFFu) | 1u;
         } else {
             /* Suppress duplicate reads within the same press */
@@ -1770,7 +2570,7 @@ void sub_001EBA20(void)
     sub_001EBA20_gen();
     fo2_vita_consume_slot_edge(self, arg, &g_eax);
     static unsigned s_log_a20 = 0;
-    if (g_vita_cur_btn && s_log_a20 < 25u) {
+    if (fo2_dbg_on() && g_vita_cur_btn && s_log_a20 < 25u) {
         s_log_a20++;
         fprintf(stderr, "[MENU_PAD] 1EBA20 self=0x%08X arg=%u cur=0x%04X -> eax=0x%02X\n",
                 (unsigned)self, (unsigned)arg, (unsigned)g_vita_cur_btn, (unsigned)(g_eax & 0xFFu));
@@ -1830,7 +2630,7 @@ void sub_001EC1B0(void)
     static unsigned s_c1b0 = 0;
     uint32_t self = g_ecx;
     s_c1b0++;
-    if (s_c1b0 == 1u || s_c1b0 == 60u) {
+    if (fo2_dbg_on() && (s_c1b0 == 1u || s_c1b0 == 60u)) {
         fprintf(stderr, "[VITA_PAD] sub_001EC1B0 #%u self=0x%08X\n", s_c1b0, (unsigned)self);
         fflush(stderr);
     }
@@ -1916,13 +2716,14 @@ void sub_002DDA13(void)                       /* XInputClose: stdcall 4 */
 void sub_002DDA1F(void)                       /* XInputGetState: stdcall 8 */
 {
     RECOMP_RR_DECL
+    if (!g_main_esp_ptr) g_main_esp_ptr = &g_esp;
     uint32_t hdev   = MEM32(g_esp + 4u);
     uint32_t pstate = MEM32(g_esp + 8u);
     if (hdev != 0u && pstate != 0u) {
         static unsigned s_poll_cnt = 0;
         uint32_t i;
         s_poll_cnt++;
-        if (s_poll_cnt == 1u || s_poll_cnt == 10u || s_poll_cnt == 100u || (s_poll_cnt % 600u) == 0u) {
+        if (fo2_dbg_on() && (s_poll_cnt == 1u || s_poll_cnt == 10u || s_poll_cnt == 100u || (s_poll_cnt % 600u) == 0u)) {
             fprintf(stderr, "[VITA_XINPUT] poll #%u pState=0x%08X\n", s_poll_cnt, (unsigned)pstate);
         }
         for (i = 0; i < 21u; i++)
@@ -1948,7 +2749,8 @@ void sub_002D7308(void)
     RECOMP_RR_DECL
 #if defined(__vita__)
     g_xinput_announced = 0; memset(g_slot_was_held, 0, sizeof g_slot_was_held); memset(g_slot_gate_until, 0, sizeof g_slot_gate_until);
-    fprintf(stderr, "[VITA_XINPUT] XInitDevices (sub_002D7308) called -> reset g_xinput_announced=0\n");
+    if (fo2_dbg_on())
+        fprintf(stderr, "[VITA_XINPUT] XInitDevices (sub_002D7308) called -> reset g_xinput_announced=0\n");
     g_esp += 12u;                        /* ret 8: return address + 2 args */
     g_eax = 0u;
 #else
