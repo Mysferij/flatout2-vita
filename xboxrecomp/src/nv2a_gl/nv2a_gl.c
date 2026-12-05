@@ -49,8 +49,13 @@ int xbox_log_quiet(void);                   /* kernel_bridge.c */
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
+#if defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
+#endif
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
+extern void *xbox_GuestPtr(uint32_t va);
 
 int nv2a_gl_adopt_window(void **win, void **ctx);
 int nv2a_gl_draw_placeholder(void);
@@ -62,6 +67,7 @@ static SDL_GLContext s_ctx;
 static int           s_state;           /* 0 untried, 1 ready, -1 failed */
 static int           s_trace;
 static int           s_finish = -1;      /* RECOMP_GL_FINISH */
+static int           s_q_on;             /* threaded submission (defined below) */
 
 static int           s_new_obj;          /* this operation uses something new */
 
@@ -2516,6 +2522,624 @@ static void dump_bmp(const char *path, const uint8_t *bgra, uint32_t w, uint32_t
  * elsewhere: the call is skipped. */
 extern void nv2a_host_frame_presented(uint32_t width, uint32_t height) __attribute__((weak));
 
+#if defined(__vita__)
+/* ── NV2A PVIDEO overlay: movies the title shows without drawing ─────
+ *
+ * D3D UpdateOverlay points PVIDEO buffer 0 at a YUY2 surface (base + offset,
+ * pitch in FORMAT, source size in SIZE_OUT) and sets PVIDEO_BUFFER bit 0.
+ * FlatOut 2 plays its XMV intros this way and stops flipping meanwhile, so
+ * without the overlay they are black with sound.
+ *
+ * The YUY2 -> RGBA conversion is far too heavy for the frame thread, so it
+ * runs on a worker pinned to the Vita's fourth core (affinity 0x08) and
+ * writes into one of two RAM buffers. gl_flip only uploads the newest
+ * finished buffer and draws a full-screen quad, which keeps the game cores
+ * free. The worker sleeps on a semaphore whenever PVIDEO is off. */
+static void gl_flip(void);
+
+static GLuint s_ovl_tex;
+static uint32_t s_ovl_w, s_ovl_h;
+volatile int g_vita_pvideo_active;
+static volatile int s_ovl_active;          /* PVIDEO is on, draw the overlay */
+static uint64_t s_guest_flip_ns;           /* last flip the title asked for */
+static int s_overlay_flip;                 /* this flip is the overlay's own */
+static volatile uint32_t s_ovl_fmt, s_ovl_key;
+
+#define OVL_BUFS 2
+static uint32_t *s_ovl_buf[OVL_BUFS];
+static size_t s_ovl_cap[OVL_BUFS];
+static pthread_mutex_t s_ovl_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int s_ovl_front = -1;      /* buffer holding the newest frame */
+static volatile int s_ovl_busy[OVL_BUFS];  /* gl_flip is uploading this one */
+static volatile uint32_t s_ovl_gen;        /* bumped after each decoded frame */
+static volatile uint32_t s_ovl_seen;       /* generation last uploaded */
+static volatile uint32_t s_ovl_bw, s_ovl_bh;
+static volatile int s_ovl_request;         /* worker should decode */
+static volatile int s_ovl_run;
+static uint32_t s_ovl_last_src = 0xFFFFFFFFu, s_ovl_last_vb = 0xFFFFFFFFu;
+static uint64_t s_ovl_last_req_ns;
+static SceUID s_ovl_sema = -1;
+static int s_ovl_worker_ok;
+
+extern uint8_t *g_vita_nv2a_base;
+extern volatile uint32_t g_nv2a_pvideo_buf_va;
+/* PVIDEO sits at 0xFD700000 (+0x8700 for buffer 0); older code assumed
+ * 0xFD008000. The HAL stores whatever block base the device holds at +0x934,
+ * so the exact address is recorded from the first BUFFER/STOP MMIO write; the
+ * candidate scan is only a fallback before that. */
+static volatile int s_ovl_reg_off = 0x708000;
+static volatile int s_ovl_reg_found;
+static const volatile uint32_t *ovl_regs(void)
+{
+    static const uint32_t cand[] = { 0x708000u, 0x808000u, 0x008000u };
+    uint32_t bva;
+    unsigned i;
+    if (!g_vita_nv2a_base) return NULL;
+    bva = __atomic_load_n(&g_nv2a_pvideo_buf_va, __ATOMIC_ACQUIRE);
+    if (bva - 0xFD000000u < 0x01000000u) {
+        uint32_t off = bva - 0xFD000000u - 0x700u;
+        if (!__atomic_load_n(&s_ovl_reg_found, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&s_ovl_reg_off, (int)off, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_ovl_reg_found, 1, __ATOMIC_RELEASE);
+            fprintf(stderr, "[pvideo] regs base=0xFD%06X (write)\n",
+                    (unsigned)(0xFD000000u + off));
+        }
+        return (const volatile uint32_t *)(g_vita_nv2a_base + off);
+    }
+    if (!__atomic_load_n(&s_ovl_reg_found, __ATOMIC_ACQUIRE)) {
+        for (i = 0; i < sizeof cand / sizeof cand[0]; i++) {
+            const volatile uint32_t *p =
+                (const volatile uint32_t *)(g_vita_nv2a_base + cand[i]);
+            if (p[0x700 / 4] & 1u) {
+                __atomic_store_n(&s_ovl_reg_off, (int)cand[i], __ATOMIC_RELEASE);
+                __atomic_store_n(&s_ovl_reg_found, 1, __ATOMIC_RELEASE);
+                fprintf(stderr, "[pvideo] regs base=0xFD%06X\n", cand[i]);
+                break;
+            }
+        }
+    }
+    return (const volatile uint32_t *)(g_vita_nv2a_base +
+        __atomic_load_n(&s_ovl_reg_off, __ATOMIC_ACQUIRE));
+}
+
+static void ovl_publish(int idx, uint32_t w, uint32_t h)
+{
+    pthread_mutex_lock(&s_ovl_lock);
+    s_ovl_bw = w;
+    s_ovl_bh = h;
+    s_ovl_front = idx;
+    s_ovl_busy[idx] = 0;
+    __atomic_store_n(&s_ovl_gen, s_ovl_gen + 1u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&s_ovl_lock);
+}
+
+static void ovl_decode_once(void)
+{
+    const volatile uint32_t *pv = ovl_regs();
+    const uint8_t *base;
+    uint32_t src, pitch, ow, oh, y, pairs;
+    int idx;
+
+    if (!pv || !__atomic_load_n(&s_ovl_run, __ATOMIC_ACQUIRE))
+        return;
+    if (!(pv[0x700 / 4] & 1u))
+        return;
+    src   = (pv[0x900 / 4] + pv[0x920 / 4]) & 0x07FFFFFFu;
+    pitch = pv[0x958 / 4] & 0x1FFFu;
+    ow    = pv[0x950 / 4] & 0xFFFFu;
+    oh    = pv[0x950 / 4] >> 16;
+    if (!pitch || !ow || !oh || ow > 2048 || oh > 2048)
+        return;
+    {
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            fprintf(stderr, "[pvideo] decode src=0x%08X pitch=%u size=%ux%u\n",
+                    src, pitch, ow, oh);
+        }
+    }
+
+    for (;;) {
+        if (!__atomic_load_n(&s_ovl_run, __ATOMIC_ACQUIRE))
+            return;
+        pthread_mutex_lock(&s_ovl_lock);
+        idx = (s_ovl_front == 0) ? 1 : 0;
+        if (!s_ovl_busy[idx]) {
+            s_ovl_busy[idx] = 1;
+            pthread_mutex_unlock(&s_ovl_lock);
+            break;
+        }
+        pthread_mutex_unlock(&s_ovl_lock);
+        sceKernelDelayThread(200);
+    }
+
+    if (s_ovl_cap[idx] < (size_t)ow * oh * 4u) {
+        free(s_ovl_buf[idx]);
+        s_ovl_cap[idx] = (size_t)ow * oh * 4u;
+        s_ovl_buf[idx] = (uint32_t *)malloc(s_ovl_cap[idx]);
+        if (!s_ovl_buf[idx]) {
+            s_ovl_cap[idx] = 0;
+            pthread_mutex_lock(&s_ovl_lock);
+            s_ovl_busy[idx] = 0;
+            pthread_mutex_unlock(&s_ovl_lock);
+            return;
+        }
+    }
+
+    base = (const uint8_t *)xbox_GuestPtr(0x80000000u + src);
+    if (!base)
+        return;
+    pairs = ow >> 1;
+    if (pairs * 4u > pitch)
+        pairs = pitch >> 2;
+    {
+        static int s_lut_init;
+        static int s_y[256], s_vr[256], s_ug[256], s_vg[256], s_ub[256];
+        static uint8_t s_clip[1024];
+        if (!s_lut_init) {
+            int i;
+            for (i = 0; i < 256; i++) {
+                s_y[i]  = ((i - 16) * 298 + 128) >> 8;
+                s_vr[i] = (409 * (i - 128)) >> 8;
+                s_ug[i] = (-100 * (i - 128)) >> 8;
+                s_vg[i] = (-208 * (i - 128)) >> 8;
+                s_ub[i] = (516 * (i - 128)) >> 8;
+            }
+            for (i = 0; i < 1024; i++) {
+                int val = i - 384;
+                s_clip[i] = (uint8_t)(val < 0 ? 0 : val > 255 ? 255 : val);
+            }
+            s_lut_init = 1;
+        }
+        const uint8_t *clip = s_clip + 384;
+        for (y = 0; y < oh; y++) {
+            const uint32_t *line32 = (const uint32_t *)(base + (size_t)y * pitch);
+            uint32_t *row = s_ovl_buf[idx] + (size_t)y * ow;
+            uint32_t p2;
+            for (p2 = 0; p2 < pairs; p2++) {
+                uint32_t w = line32[p2];
+                int y0 = s_y[w & 0xFFu];
+                uint32_t u = (w >> 8) & 0xFFu;
+                int y1 = s_y[(w >> 16) & 0xFFu];
+                uint32_t v = w >> 24;
+                int vr = s_vr[v];
+                int ug = s_ug[u] + s_vg[v];
+                int ub = s_ub[u];
+                row[p2 * 2u]      = 0xFF000000u | ((uint32_t)clip[y0 + ub] << 16)
+
+                                  | ((uint32_t)clip[y0 + ug] << 8) | (uint32_t)clip[y0 + vr];
+                row[p2 * 2u + 1u] = 0xFF000000u | ((uint32_t)clip[y1 + ub] << 16)
+
+                                  | ((uint32_t)clip[y1 + ug] << 8) | (uint32_t)clip[y1 + vr];
+            }
+            if (ow & 1u) {
+                uint32_t last = ow - 1u;
+                row[last] = last ? row[last - 1u] : 0xFF000000u;
+            }
+        }
+    }
+    ovl_publish(idx, ow, oh);
+}
+
+static void ovl_worker_main(void)
+{
+    for (;;) {
+        sceKernelWaitSema(s_ovl_sema, 1, NULL);
+        while (__atomic_exchange_n(&s_ovl_request, 0, __ATOMIC_ACQ_REL)) {
+            if (__atomic_load_n(&s_ovl_run, __ATOMIC_ACQUIRE))
+                ovl_decode_once();
+        }
+    }
+}
+
+static int ovl_worker_entry(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    ovl_worker_main();
+    return 0;
+}
+
+static void ovl_start_worker(void)
+{
+    static int tried;
+    SceUID tid;
+
+    if (tried)
+        return;
+    tried = 1;
+    s_ovl_run = 1;
+    s_ovl_sema = sceKernelCreateSema("fo2_vid_sema", 0, 0, 1, NULL);
+    if (s_ovl_sema < 0) {
+        s_ovl_sema = -1;
+        return;
+    }
+    /* Fourth core (CPU 3 = 0x08) with the audio thread; fall back to any
+     * core when the system keeps it locked. */
+    tid = sceKernelCreateThread("fo2_vid_dec", ovl_worker_entry,
+                                0x70, 0x8000, 0, 0x08, NULL);
+    if (tid < 0)
+        tid = sceKernelCreateThread("fo2_vid_dec", ovl_worker_entry,
+                                    0x70, 0x8000, 0, 0, NULL);
+    if (tid >= 0) {
+        sceKernelStartThread(tid, 0, NULL);
+        s_ovl_worker_ok = 1;
+    } else {
+        s_ovl_run = 0;
+    }
+}
+
+static void ovl_wake_worker(void)
+{
+    if (s_ovl_worker_ok && s_ovl_sema >= 0)
+        sceKernelSignalSema(s_ovl_sema, 1);
+    else
+        ovl_decode_once();
+}
+
+static GLuint ovl_link_prog(const char *pvs, const char *pfs)
+{
+    GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+    GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+    GLuint p;
+
+    glShaderSource(vs, 1, &pvs, NULL); glCompileShader(vs);
+    glShaderSource(fs, 1, &pfs, NULL); glCompileShader(fs);
+    p = glCreateProgram();
+    glAttachShader(p, vs); glAttachShader(p, fs);
+    glBindAttribLocation(p, 0, "aP");
+    glBindAttribLocation(p, 1, "aT");
+    glLinkProgram(p);
+    glDeleteShader(vs); glDeleteShader(fs);
+    return p;
+}
+
+/* Upload only when the worker has published a frame the screen does not
+ * have yet; the copy itself is the one GL call left on the frame thread. */
+static void ovl_upload(void)
+{
+    uint32_t g, seen, w, h;
+    int idx, ok = 0;
+
+    pthread_mutex_lock(&s_ovl_lock);
+    g = __atomic_load_n(&s_ovl_gen, __ATOMIC_ACQUIRE);
+    seen = __atomic_load_n(&s_ovl_seen, __ATOMIC_ACQUIRE);
+    if (g == seen || s_ovl_front < 0 || !s_ovl_buf[s_ovl_front]) {
+        pthread_mutex_unlock(&s_ovl_lock);
+        return;
+    }
+    idx = s_ovl_front;
+    s_ovl_busy[idx] = 1;
+    w = s_ovl_bw;
+    h = s_ovl_bh;
+    pthread_mutex_unlock(&s_ovl_lock);
+
+    if (w && h && w <= 2048 && h <= 2048) {
+        if (!s_ovl_tex || s_ovl_w != w || s_ovl_h != h) {
+            if (!s_ovl_tex)
+                glGenTextures(1, &s_ovl_tex);
+            active_unit(0);
+            bind_tex(s_ovl_tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, s_ovl_buf[idx]);
+            s_ovl_w = w;
+            s_ovl_h = h;
+        } else {
+            active_unit(0);
+            bind_tex(s_ovl_tex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h,
+                            GL_RGBA, GL_UNSIGNED_BYTE, s_ovl_buf[idx]);
+        }
+        ok = 1;
+    }
+    tex_bind_forget();
+    pthread_mutex_lock(&s_ovl_lock);
+    s_ovl_busy[idx] = 0;
+    if (ok)
+        __atomic_store_n(&s_ovl_seen, g, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&s_ovl_lock);
+}
+
+static void ovl_quad_draw(void)
+{
+    /* Top-down YUY2 buffer -> flip V (the first row is the top of the frame). */
+    float qv[16] = {
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         1.0f, -1.0f, 1.0f, 1.0f,
+        -1.0f,  1.0f, 0.0f, 0.0f,
+         1.0f,  1.0f, 1.0f, 0.0f
+    };
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, qv);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, qv + 2);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    s_attr_on = 0;
+    glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+}
+
+static void ovl_draw_plain(void)
+{
+    static GLuint prog;
+    if (!s_ovl_tex)
+        return;
+    if (!prog) {
+        const char *pvs = "attribute vec2 aP; attribute vec2 aT; varying vec2 vT; void main(){ vT=aT; gl_Position=vec4(aP,0.0,1.0); }";
+        const char *pfs = "precision mediump float; varying vec2 vT; uniform sampler2D uS; void main(){ gl_FragColor=texture2D(uS, vT); }";
+        prog = ovl_link_prog(pvs, pfs);
+        if (!prog)
+            return;
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "uS"), 0);
+    }
+    glUseProgram(prog);
+    s_cur_prog = prog;
+    active_unit(0);
+    bind_tex(s_ovl_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    ovl_quad_draw();
+}
+
+void nv2a_gl_present_rgba(const uint8_t *rgba, uint32_t w, uint32_t h)
+{
+    if (!rgba || !w || !h || w > 2048 || h > 2048) return;
+    if (!ready()) return;
+    if (!s_ovl_tex || s_ovl_w != w || s_ovl_h != h) {
+        if (!s_ovl_tex) glGenTextures(1, &s_ovl_tex);
+        active_unit(0);
+        bind_tex(s_ovl_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        s_ovl_w = w;
+        s_ovl_h = h;
+    } else {
+        active_unit(0);
+        bind_tex(s_ovl_tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h,
+                        GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 960, 544);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glColorMask(1, 1, 1, 1);
+    ovl_draw_plain();
+    tex_bind_forget();
+    vglSwapBuffers(GL_FALSE);
+}
+
+void nv2a_gl_present_yuv420(const uint8_t *y_p, int y_stride,
+                            const uint8_t *u_p, int u_stride,
+                            const uint8_t *v_p, int v_stride,
+                            uint32_t w, uint32_t h)
+{
+    static GLuint yuv_prog = 0;
+    static GLuint tex_y = 0, tex_u = 0, tex_v = 0;
+    static uint32_t cw = 0, ch = 0;
+    if (!y_p || !u_p || !v_p || !w || !h || !ready()) return;
+
+    if (!yuv_prog) {
+        const char *pvs = "attribute vec2 aP; attribute vec2 aT; varying vec2 vT; void main(){ vT=aT; gl_Position=vec4(aP,0.0,1.0); }";
+        const char *pfs =
+            "precision mediump float; varying vec2 vT;"
+            "uniform sampler2D uY; uniform sampler2D uU; uniform sampler2D uV;"
+            "void main(){"
+            " float y = texture2D(uY, vT).r - 0.0625;"
+            " float u = texture2D(uU, vT).r - 0.5;"
+            " float v = texture2D(uV, vT).r - 0.5;"
+            " float r = 1.164 * y + 1.596 * v;"
+            " float g = 1.164 * y - 0.391 * u - 0.813 * v;"
+            " float b = 1.164 * y + 2.018 * u;"
+            " gl_FragColor = vec4(r, g, b, 1.0);"
+            "}";
+        yuv_prog = ovl_link_prog(pvs, pfs);
+        if (!yuv_prog) return;
+        glUseProgram(yuv_prog);
+        glUniform1i(glGetUniformLocation(yuv_prog, "uY"), 0);
+        glUniform1i(glGetUniformLocation(yuv_prog, "uU"), 1);
+        glUniform1i(glGetUniformLocation(yuv_prog, "uV"), 2);
+    }
+
+    int realloc_tex = (!tex_y || cw != w || ch != h);
+    if (realloc_tex) {
+        if (!tex_y) { glGenTextures(1, &tex_y); glGenTextures(1, &tex_u); glGenTextures(1, &tex_v); }
+        cw = w; ch = h;
+    }
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    active_unit(0); bind_tex(tex_y);
+    if (realloc_tex) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, (GLsizei)w, (GLsizei)h, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
+    }
+    if (y_stride == (int)w) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_LUMINANCE, GL_UNSIGNED_BYTE, y_p);
+    else for (uint32_t r = 0; r < h; r++) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)r, (GLsizei)w, 1, GL_LUMINANCE, GL_UNSIGNED_BYTE, y_p + r * (size_t)y_stride);
+
+    uint32_t hw = w >> 1, hh = h >> 1;
+    active_unit(1); bind_tex(tex_u);
+    if (realloc_tex) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, (GLsizei)hw, (GLsizei)hh, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
+    }
+    if (u_stride == (int)hw) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)hw, (GLsizei)hh, GL_LUMINANCE, GL_UNSIGNED_BYTE, u_p);
+    else for (uint32_t r = 0; r < hh; r++) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)r, (GLsizei)hw, 1, GL_LUMINANCE, GL_UNSIGNED_BYTE, u_p + r * (size_t)u_stride);
+
+    active_unit(2); bind_tex(tex_v);
+    if (realloc_tex) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, (GLsizei)hw, (GLsizei)hh, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
+    }
+    if (v_stride == (int)hw) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)hw, (GLsizei)hh, GL_LUMINANCE, GL_UNSIGNED_BYTE, v_p);
+    else for (uint32_t r = 0; r < hh; r++) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)r, (GLsizei)hw, 1, GL_LUMINANCE, GL_UNSIGNED_BYTE, v_p + r * (size_t)v_stride);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 960, 544);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glColorMask(1, 1, 1, 1);
+    glUseProgram(yuv_prog);
+    s_cur_prog = yuv_prog;
+    ovl_quad_draw();
+    active_unit(0);
+    tex_bind_forget();
+    vglSwapBuffers(GL_FALSE);
+}
+
+void nv2a_gl_stop_rgba(void)
+{
+    __atomic_store_n(&s_ovl_active, 0, __ATOMIC_RELEASE);
+    g_vita_pvideo_active = 0;
+    if (ready()) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, 960, 544);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        vglSwapBuffers(GL_FALSE);
+    }
+}
+
+/* For the menu background (bg_mainn.xmv) the title draws its UI over a
+ * colour-keyed video surface. Show the video only where the surface still
+ * holds the key colour, so the UI stays on top. */
+static void ovl_draw_keyed(GLuint surf_tex, float u1, float v1, uint32_t key)
+{
+    static GLuint prog;
+    static GLint lsv = -1, lkey = -1;
+    if (!s_ovl_tex)
+        return;
+    if (!prog) {
+        const char *pvs = "attribute vec2 aP; attribute vec2 aT; varying vec2 vT; void main(){ vT=aT; gl_Position=vec4(aP,0.0,1.0); }";
+        const char *pfs = "precision mediump float; varying vec2 vT;"
+                          "uniform sampler2D uS; uniform sampler2D uV;"
+                          "uniform vec2 uSV; uniform vec3 uKey;"
+                          "void main(){ vec4 b=texture2D(uS, vec2(vT.x*uSV.x, (1.0-vT.y)*uSV.y));"
+                          " if (distance(b.rgb, uKey) > 0.02) discard;"
+                          " gl_FragColor=texture2D(uV, vT); }";
+        prog = ovl_link_prog(pvs, pfs);
+        if (!prog)
+            return;
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "uS"), 0);
+        glUniform1i(glGetUniformLocation(prog, "uV"), 1);
+        lsv = glGetUniformLocation(prog, "uSV");
+        lkey = glGetUniformLocation(prog, "uKey");
+    }
+    glUseProgram(prog);
+    s_cur_prog = prog;
+    active_unit(0);
+    bind_tex(surf_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    active_unit(1);
+    bind_tex(s_ovl_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glUniform2f(lsv, u1, v1);
+    glUniform3f(lkey,
+                (float)((key >> 16) & 0xFFu) / 255.0f,
+                (float)((key >> 8) & 0xFFu) / 255.0f,
+                (float)(key & 0xFFu) / 255.0f);
+    ovl_quad_draw();
+    active_unit(0);
+}
+
+/* Called on the executor/ack thread every pass (g_nv2a_overlay_tick). It
+ * stays cheap: read the registers, hand a new frame to the worker and, when
+ * the title has stopped flipping for a movie, present the last one. */
+static void nv2a_gl_overlay_tick(void)
+{
+    const volatile uint32_t *pv;
+    uint64_t now;
+    uint32_t src, vb;
+
+    if (s_state <= 0)
+        return;
+    {
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            fprintf(stderr, "[pvideo] tick installed\n");
+        }
+    }
+    pv = ovl_regs();
+    if (!pv)
+        return;
+    if (!(pv[0x700 / 4] & 1u)) {
+        __atomic_store_n(&s_ovl_active, 0, __ATOMIC_RELEASE);
+        g_vita_pvideo_active = 0;
+        __atomic_store_n(&s_ovl_run, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_ovl_request, 0, __ATOMIC_RELEASE);
+        s_ovl_last_src = 0xFFFFFFFFu;
+        s_ovl_last_vb = 0xFFFFFFFFu;
+        s_ovl_last_req_ns = 0;
+        return;
+    }
+
+    __atomic_store_n(&s_ovl_fmt, pv[0x958 / 4], __ATOMIC_RELAXED);
+    __atomic_store_n(&s_ovl_key, pv[0xB00 / 4] & 0xFFFFFFu, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_ovl_active, 1, __ATOMIC_RELEASE);
+    g_vita_pvideo_active = 1;
+    __atomic_store_n(&s_ovl_run, 1, __ATOMIC_RELEASE);
+    ovl_start_worker();
+
+    now = hz_now();
+    src = (pv[0x900 / 4] + pv[0x920 / 4]) & 0x07FFFFFFu;
+    vb  = pv[0x928 / 4] ^ pv[0x950 / 4];
+    if (s_ovl_last_src == 0xFFFFFFFFu)
+        fprintf(stderr, "[pvideo] start src=0x%08X pitch=%u size=%ux%u fmt=0x%08X\n",
+                src, pv[0x958 / 4] & 0x1FFFu,
+                pv[0x950 / 4] & 0xFFFFu, pv[0x950 / 4] >> 16, pv[0x958 / 4]);
+    if (src != s_ovl_last_src || vb != s_ovl_last_vb) {
+        s_ovl_last_src = src;
+        s_ovl_last_vb = vb;
+        s_ovl_last_req_ns = now;
+        __atomic_store_n(&s_ovl_request, 1, __ATOMIC_RELEASE);
+        ovl_wake_worker();
+    }
+
+    if (!s_q_on &&
+        __atomic_load_n(&s_ovl_gen, __ATOMIC_ACQUIRE) !=
+            __atomic_load_n(&s_ovl_seen, __ATOMIC_ACQUIRE)) {
+        s_overlay_flip = 1;
+        gl_flip();
+        s_overlay_flip = 0;
+    }
+}
+#endif /* __vita__ */
+
 static void gl_flip(void)
 {
     state_dirty();
@@ -2528,6 +3152,10 @@ static void gl_flip(void)
 
     if (!ready())
         return;
+#if defined(__vita__)
+    if (!s_overlay_flip)
+        s_guest_flip_ns = hz_now();
+#endif
     s_frame++;
     fo2_vita_state_probe();
     {
@@ -2602,6 +3230,17 @@ static void gl_flip(void)
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(1, 1, 1, 1);
+#if defined(__vita__)
+        ovl_upload();
+        if (s_ovl_active && s_ovl_tex) {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, 960, 544);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
+            glDisable(GL_BLEND);
+            ovl_draw_plain();
+        } else
+#endif
         if (!nv2a_gl_draw_placeholder()) {
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT);
@@ -2610,6 +3249,9 @@ static void gl_flip(void)
         goto swap;
     }
 
+#if defined(__vita__)
+    ovl_upload();
+#endif
     if (dump_every && (s_frame % (uint32_t)dump_every) == 0) {
         size_t need = (size_t)s->pw * s->ph * 4;
         if (need > pix_cap) {
@@ -2694,6 +3336,15 @@ static void gl_flip(void)
             glDisableVertexAttribArray(1);
             s_attr_on = 0;
             glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+            if (s_ovl_active && s_ovl_tex) {
+                if (!s_overlay_flip && (s_ovl_fmt & (1u << 20))) {
+                    /* Menu background: video under the title's UI. */
+                    ovl_draw_keyed(s->tex, u1, v1, s_ovl_key);
+                } else {
+                    /* A movie: cover whatever the surface still holds. */
+                    ovl_draw_plain();
+                }
+            }
         }
     }
 swap:
@@ -2838,7 +3489,6 @@ typedef struct {
 #define PROG_ROWS 136
 #define CONST_ROWS 192
 
-static int s_q_on;
 static uint8_t *s_q;
 static size_t s_q_head, s_q_tail;               /* bytes written / read, ever */
 static int s_q_consumer_waits, s_q_producer_waits, s_q_flips;
@@ -3217,6 +3867,12 @@ static const Nv2aBackend s_backend_gl = {
 
 void nv2a_gl_install(void)
 {
+#if defined(__vita__)
+    {
+        extern void (*g_nv2a_overlay_tick)(void);
+        g_nv2a_overlay_tick = nv2a_gl_overlay_tick;
+    }
+#endif
     {
         const char *e = getenv("RECOMP_GL_THREAD");
         s_q_on = e && *e == '1' && q_start();

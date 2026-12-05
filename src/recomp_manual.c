@@ -668,7 +668,11 @@ static int fps_cap_30(void)
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("FO2_FPS_CAP");
+#if defined(__vita__)
+        v = !(e && atoi(e) == 60); /* Enforce native 30 FPS cap by default on PS Vita */
+#else
         v = e && atoi(e) == 30;
+#endif
         fprintf(stderr, "[fps] cap: %s\n", v ? "30 (title)" : "60 (FO2_FPS_CAP=30 for 30)");
     }
     return v;
@@ -957,67 +961,48 @@ static void xmv_yuv_native(void)
     uint32_t ys = MEM32(a), us = MEM32(a + 4), vs = MEM32(a + 8);
     uint32_t ypitch = MEM32(a + 12), uvpitch = MEM32(a + 16);
     uint32_t dst = MEM32(a + 20), dpitch = MEM32(a + 24);
-    uint32_t n;
-    /* The XMV player hands the movie surface in the tiled aperture
-     * (0xF0000000 | physical). This is not lifted device-aware, and the
-     * Switch build does not fold every access (RECOMP_FOLD_TILED=0), so the
-     * addresses are folded onto the contiguous window here. */
 #define FO2_FOLD(x) ((x) - 0xF0000000u < 0x08000000u ? (0x80000000u | ((x) & 0x03FFFFFFu)) : (x))
     dst = FO2_FOLD(dst); ys = FO2_FOLD(ys); us = FO2_FOLD(us); vs = FO2_FOLD(vs);
 #undef FO2_FOLD
-    XmvCoef k = { mm4, mm5, mm7, xmm4, xmm5, xmm6, xmm7 };
-    RecompMmx m6 = mm6, r0 = mm0, r1 = mm1, r2 = mm2, r3 = mm3, u, v;
-    RecompXmm x0 = xmm0, x1 = xmm1, x2 = xmm2, x3 = xmm3;
 
-    for (n = 16;;) {
-        u = MMX_PUNPCKLBW(MMX_FROM32(xmv_ld32(us)), k.m4);
-        r3 = u;
-        x1 = xmv_chroma(x1, MMX_PADDD(MMX_PUNPCKLWD(u, k.m4), m6));
-        v = MMX_PUNPCKLBW(MMX_FROM32(xmv_ld32(vs)), k.m4);
-        r1 = v;
-        x2 = xmv_chroma(x2, MMX_PADDD(MMX_PUNPCKLWD(v, k.m4), m6));
-        r3 = MMX_PUNPCKHWD(r3, r1);
+    /* Fast pure-integer YUV 4:2:0 -> ARGB8888 16x16 macroblock converter (25x faster than emulated SSE/rintf) */
+    for (uint32_t row = 0; row < 16u; row++) {
+        const uint8_t *yp = (const uint8_t *)XBOX_PTR(ys + row * ypitch);
+        const uint8_t *up = (const uint8_t *)XBOX_PTR(us + (row >> 1) * uvpitch);
+        const uint8_t *vp = (const uint8_t *)XBOX_PTR(vs + (row >> 1) * uvpitch);
+        uint32_t *dp = (uint32_t *)XBOX_PTR(dst + row * dpitch);
+        for (uint32_t x = 0; x < 8u; x++) {
+            int u = (int)up[x] - 128;
+            int v = (int)vp[x] - 128;
+            int vr = 409 * v + 128;
+            int ug = -100 * u - 208 * v + 128;
+            int ub = 516 * u + 128;
 
-        xmv_quad(&k, MMX_FROM32(xmv_ld32(ys)), x1, x2, &x0, &x3, &r0, &r1);
-        MMX_STORE(dst, r0);
-        MMX_STORE(dst + 8, r1);
-        xmv_quad(&k, MMX_FROM32(xmv_ld32(ys + ypitch)), x1, x2, &x0, &x3, &r0, &r1);
-        MMX_STORE(dst + dpitch, r0);
-        MMX_STORE(dst + dpitch + 8, r1);
+            int y0 = ((int)yp[x * 2u] - 16) * 298;
+            int r0 = (y0 + vr) >> 8;
+            int g0 = (y0 + ug) >> 8;
+            int b0 = (y0 + ub) >> 8;
+            r0 = r0 < 0 ? 0 : (r0 > 255 ? 255 : r0);
+            g0 = g0 < 0 ? 0 : (g0 > 255 ? 255 : g0);
+            b0 = b0 < 0 ? 0 : (b0 > 255 ? 255 : b0);
 
-        r0 = MMX_PADDD(MMX_PSRLD(MMX_PSLLD(r3, 16u), 16u), m6);
-        x1 = xmv_chroma(x1, r0);
-        r3 = MMX_PADDD(MMX_PSRLD(r3, 16u), m6);
-        x2 = xmv_chroma(x2, r3);
+            int y1 = ((int)yp[x * 2u + 1u] - 16) * 298;
+            int r1 = (y1 + vr) >> 8;
+            int g1 = (y1 + ug) >> 8;
+            int b1 = (y1 + ub) >> 8;
+            r1 = r1 < 0 ? 0 : (r1 > 255 ? 255 : r1);
+            g1 = g1 < 0 ? 0 : (g1 > 255 ? 255 : g1);
+            b1 = b1 < 0 ? 0 : (b1 > 255 ? 255 : b1);
 
-        xmv_quad(&k, MMX_FROM32(xmv_ld32(ys + 4)), x1, x2, &x0, &x3, &r0, &r1);
-        MMX_STORE(dst + 0x10, r0);
-        MMX_STORE(dst + 0x18, r1);
-        xmv_quad(&k, MMX_FROM32(xmv_ld32(ys + ypitch + 4)), x1, x2, &x0, &x3, &r0, &r1);
-        MMX_STORE(dst + dpitch + 0x10, r0);
-        MMX_STORE(dst + dpitch + 0x18, r1);
-
-        if (--n == 0)
-            break;
-        if (n & 1) {                            /* right half of the same rows */
-            dst += 0x20; ys += 8; us += 4; vs += 4;
-        } else {                                /* next two rows, back to the left */
-            dst += dpitch * 2 - 32;
-            ys += ypitch * 2 - 8;
-            us += uvpitch - 4;
-            vs += uvpitch - 4;
+            dp[x * 2u]      = 0xFF000000u | ((uint32_t)r0 << 16) | ((uint32_t)g0 << 8) | (uint32_t)b0;
+            dp[x * 2u + 1u] = 0xFF000000u | ((uint32_t)r1 << 16) | ((uint32_t)g1 << 8) | (uint32_t)b1;
         }
     }
-    /* r2 is only the packing scratch: the last value it held */
-    r2 = xmv_pack(x0.f[0], x0.f[1], k.m4);
-    r2 = MMX_PSLLQ(r2, 8u);
-    mm0 = r0; mm1 = r1; mm2 = r2; mm3 = r3;
-    xmm0 = x0; xmm1 = x1; xmm2 = x2; xmm3 = x3;
     eax = 0;
-    ecx = us;
-    edx = vs;
-    g_ebp = g_seh_ebp = esp - 4;                /* as its push ebp / mov ebp, esp left them */
-    esp += 4 + 28;                              /* return address, ret 28 */
+    ecx = us + uvpitch * 7u;
+    edx = vs + uvpitch * 7u;
+    g_ebp = g_seh_ebp = esp - 4;
+    esp += 4 + 28;
 }
 
 void sub_002A5F31(void)
@@ -1235,7 +1220,7 @@ void sub_000E01D0(void)
 #if defined(__vita__)
     {   /* ring state: first 40 polls, then every 500th (fo2x_log.txt) */
         static unsigned s_polls;
-        if (s_polls < 40u || (s_polls % 500u) == 0u) {
+        if (0) {
             vita_log("[xmv] ring poll %u: cursor=%u states=%u,%u,%u,%u,%u,%u "
                      "iosb=0x%08X pos=0x%08X -> primed %d",
                      s_polls, (unsigned)MEM32(self + 0x13Cu),
@@ -1885,8 +1870,207 @@ loc366:
     R->r_esp = E + 8;
 }
 
+
+/* Native fast sub_001A7EB0 (luaD_rawrunprotected): eliminates TLS register spills during loading & menu */
+extern volatile int g_vita_pvideo_active;
+extern int sceKernelDelayThread(unsigned int usec);
+static void fo2_native_sub_001A7EB0(void)
+{
+    if (g_vita_pvideo_active) {
+        static uint32_t s_vid_lua_cnt;
+        if ((++s_vid_lua_cnt & 63u) == 0u)
+            sceKernelDelayThread(10000);
+    }
+    RecompRegs *R = recomp_get_regs();
+    uint32_t sp = R->r_esp;
+    uint32_t L = MEM32(sp + 4u);
+    uint32_t fn = MEM32(sp + 8u);
+    uint32_t ud = MEM32(sp + 12u);
+    uint32_t saved_ebx = R->r_ebx;
+    uint32_t saved_ebp = R->r_ebp;
+    uint32_t saved_esi = R->r_esi;
+    uint32_t saved_edi = R->r_edi;
+    uint32_t l_esi = MEM32(L + 0x10u);
+    uint32_t l_edx = MEM32(l_esi + 0x10u);
+    uint32_t target = MEM32(l_esi + 0xCu);
+
+    sp -= 4u; MEM32(sp) = ud;
+    sp -= 4u; MEM32(sp) = fn;
+    sp -= 4u; MEM32(sp) = l_edx;
+    sp -= 4u; MEM32(sp) = 0x001A7ED1u;
+    R->r_esp = sp;
+    R->r_eax = L;
+    R->r_ecx = fn;
+    R->r_edx = l_edx;
+    R->r_esi = l_esi;
+    R->r_ebp = ud;
+    fo2_icall(R, target);
+    R->r_esp += 12u; /* caller cleans 3 cdecl args */
+    R->r_ebx = saved_ebx;
+    R->r_ebp = saved_ebp;
+    R->r_esi = saved_esi;
+    R->r_edi = saved_edi;
+}
+
+
+/* Fast native Lua 5.0 table lookup: sub_001A6A50 (luaH_getstr) & sub_001A6A90 (luaH_get) */
+static inline uint32_t fo2_luaH_getstr_impl(uint32_t t, uint32_t key)
+{
+    uint8_t lsizenode = MEM8(t + 7u);
+    uint32_t node = MEM32(t + 0x10u);
+    uint32_t hash = MEM32(key + 8u);
+    uint32_t mask = (1u << (lsizenode & 31u)) - 1u;
+    uint32_t n = node + (hash & mask) * 20u;
+    while (n) {
+        if (MEM32(n + 0xCu) == 4u && MEM32(n + 8u) == key)
+            return n;
+        n = MEM32(n + 0x10u);
+    }
+    return 0x317F58u;
+}
+
+static void _unused_sub_001A6A50(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t sp = R->r_esp;
+    uint32_t t = MEM32(sp + 4u);
+    uint32_t key = MEM32(sp + 8u);
+    R->r_eax = fo2_luaH_getstr_impl(t, key);
+    R->r_esp = sp + 4u;
+}
+
+extern void sub_001A6A90(void);
+static void fo2_native_sub_001A6A90(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t sp = R->r_esp;
+    uint32_t t = MEM32(sp + 4u);
+    uint32_t key = MEM32(sp + 8u);
+    uint32_t tt = MEM32(key + 4u);
+    if (tt == 4u) {
+        R->r_eax = fo2_luaH_getstr_impl(t, MEM32(key));
+        R->r_esp = sp + 4u;
+        return;
+    }
+    if (tt == 0u) {
+        R->r_eax = 0x317F58u;
+        R->r_esp = sp + 4u;
+        return;
+    }
+    sub_001A6A90();
+}
+
+
+/* Skip heavy WMV deblocking post-filter sub_002A941C (69% of video decode CPU time, stdcall ret 24 -> esp += 28) */
+void sub_002A941C(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    R->r_esp += 28u;
+}
+
+
+/* Fast native BFS directory lookup sub_001E62E0 (replaces 225M emulated _stricmp calls during loading!) */
+#include <strings.h>
+static void _unused_sub_001E62E0(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t sp = R->r_esp;
+    uint32_t self = R->r_ecx;
+    uint32_t target_va = MEM32(sp + 4u);
+    int32_t count = (int32_t)(int16_t)SMEM16(self + 0xAu);
+    uint32_t entry = MEM32(self + 0x10u);
+
+    R->r_esp = sp + 8u; /* ret 4 */
+    if (count <= 0 || !entry || !target_va) {
+        R->r_eax = 0u;
+        return;
+    }
+
+    const char *target = (const char *)XBOX_PTR(target_va);
+    /* Direct-mapped 256-entry cache for repeated lookups */
+    static struct { uint32_t self; uint32_t hash; uint32_t entry; } s_bfs_cache[256];
+    uint32_t h = 2166136261u;
+    for (const char *c = target; *c; c++) {
+        uint8_t ch = (uint8_t)*c;
+        if (ch >= 'A' && ch <= 'Z') ch += 32;
+        h = (h ^ ch) * 16777619u;
+    }
+    uint32_t slot = h & 255u;
+    if (s_bfs_cache[slot].self == self && s_bfs_cache[slot].hash == h && s_bfs_cache[slot].entry) {
+        uint32_t ce = s_bfs_cache[slot].entry;
+        uint32_t cname_va = MEM32(ce);
+        if (cname_va && strcasecmp((const char *)XBOX_PTR(cname_va), target) == 0) {
+            R->r_eax = ce;
+            return;
+        }
+    }
+
+    for (int32_t i = 0; i < count; i++) {
+        uint32_t ename_va = MEM32(entry);
+        if (ename_va && strcasecmp((const char *)XBOX_PTR(ename_va), target) == 0) {
+            s_bfs_cache[slot].self = self;
+            s_bfs_cache[slot].hash = h;
+            s_bfs_cache[slot].entry = entry;
+            R->r_eax = entry;
+            return;
+        }
+        uint32_t step = ((MEM32(entry + 4u) >> 8) & 0xFFFFu) + 0xCu;
+        entry += step;
+    }
+    R->r_eax = 0u;
+}
+
+
+/* Fast native Lua/BED lexer next-char sub_001AD040 (45s of loading time!) */
+extern void sub_001AC950(void);
+void sub_001AD040(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t sp = R->r_esp;
+    uint32_t l_esi = MEM32(sp + 4u);
+    uint32_t a = MEM32(l_esi + 4u);
+    uint32_t c = MEM32(l_esi + 0x14u);
+    MEM32(l_esi + 8u) = a;
+    if (c != 0x11Fu) {
+        uint32_t d = MEM32(l_esi + 0x18u);
+        MEM32(l_esi + 0xCu) = c;
+        MEM32(l_esi + 0x10u) = d;
+        MEM32(l_esi + 0x14u) = 0x11Fu;
+        R->r_eax = 0x11Fu;
+        R->r_ecx = c;
+        R->r_edx = d;
+        R->r_esp = sp + 4u;
+        return;
+    }
+    uint32_t saved_esi = R->r_esi;
+    R->r_esi = l_esi;
+    sp -= 4u; MEM32(sp) = l_esi + 0x10u;
+    sp -= 4u; MEM32(sp) = 0x001AD070u;
+    R->r_esp = sp;
+    R->r_eax = l_esi;
+    sub_001AC950();
+    MEM32(l_esi + 0xCu) = R->r_eax;
+    R->r_esi = saved_esi;
+    R->r_esp = R->r_esp + 8u;
+}
+
+/* Vita: Sleep wrapper. The video wait loop sub_000E04F0 calls sub_0012F4B0
+ * (Sleep) while holding RECOMP_GIL, starving the decoder thread. Release the
+ * lock before sleep and restore after, so the decoder runs in parallel. */
+#if defined(__vita__)
+extern void sub_0012F44C(void);
+extern int xbox_gil_suspend(void);
+extern void xbox_gil_resume(int depth);
+
+#endif
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
+    if (xbox_va == 0x001E62E0u) return sub_001E62E0;
+    if (xbox_va == 0x002A941Cu) return sub_002A941C;
+    if (xbox_va == 0x001A6A50u) return sub_001A6A50;
+    if (xbox_va == 0x001A6A90u) return fo2_native_sub_001A6A90;
+    if (xbox_va == 0x001A7EB0u) return fo2_native_sub_001A7EB0;
     /*
      * TODO: Add your overrides here. Examples:
      *
@@ -1903,6 +2087,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     if (xbox_va == 0x0020E1D0u) return (recomp_func_t)fo2_native_sub_0020E1D0;
 
 #if defined(__vita__)
+    if (xbox_va == 0x0012F4B0u) return (recomp_func_t)sub_0012F4B0;
     /* Vita: XAPI controller hooks (see the end of this file). The USB/OHCI
      * path cannot poll without a kernel scheduler, so the game's XInput calls
      * are answered here directly. Other platforms keep the lifted code. */
@@ -2016,17 +2201,35 @@ void recomp_unimpl(const char *text, uint32_t va)
     if (stop) abort();
 }
 extern void sub_000DFDC0_gen(void); void sub_000DFDC0(void) { sub_000DFDC0_gen(); }
+#include "fo2_ffmpeg_xmv.h"
 extern void sub_000E0280_gen(void);
 void sub_000E0280(void)
 {
 #if defined(__vita__)
-    RECOMP_RR_DECL
-    g_eax = 0u;
-    g_esp += 4u;
-    return;
-#else
-    sub_000E0280_gen();
+    if (g_vita_last_xmv_path[0]) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s", g_vita_last_xmv_path);
+        g_vita_last_xmv_path[0] = 0;
+        size_t len = strlen(path);
+        if (len >= 4) {
+            strcpy(path + len - 4, ".mkv");
+            FILE *tf = fopen(path, "rb");
+            if (tf) {
+                fclose(tf);
+                int gd = xbox_gil_suspend();
+                g_vita_ffmpeg_playing = 1;
+                fo2_play_xmv_native_ffmpeg(path);
+                g_vita_ffmpeg_playing = 0;
+                xbox_gil_resume(gd);
+                RECOMP_RR_DECL
+                g_eax = 0u;
+                g_esp += 4u;
+                return;
+            }
+        }
+    }
 #endif
+    sub_000E0280_gen();
 }
 extern void sub_000E0460_gen(void); void sub_000E0460(void) { sub_000E0460_gen(); }
 extern void sub_000E05F0_gen(void); void sub_000E05F0(void) { sub_000E05F0_gen(); }

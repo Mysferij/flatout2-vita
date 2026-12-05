@@ -198,7 +198,7 @@ if(VITA)
     # xbox_nv2a_gl (via xboxrecomp) references glViewport/glUseProgram/
     # glBindTexture, so vitaGL and vitashark go after it on the link line.
     target_link_libraries(${PROJECT_NAME} PRIVATE
-        xbox_nv2a_gl vitaGL vitashark mathneon SceShaccCgExt SceShaccCg_stub taihen_stub  SDL2
+        xbox_nv2a_gl avformat avcodec swscale swresample avutil mp3lame mpg123 z vitaGL vitashark mathneon SceShaccCgExt SceShaccCg_stub taihen_stub  SDL2
         SceLibKernel_stub SceSysmem_stub SceDisplay_stub SceCtrl_stub SceAudio_stub SceGxm_stub
         stdc++ m c)
     set_property(SOURCE src/vita.c APPEND PROPERTY

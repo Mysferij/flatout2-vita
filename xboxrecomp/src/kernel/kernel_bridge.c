@@ -615,8 +615,20 @@ static uint32_t guest_thread_self(void)
 
 /* The calling thread is ending: free its slot (three threads per movie would
  * otherwise fill the table within a few cutscenes). */
+#if defined(__vita__)
+static __thread int t_is_xmv_decoder;
+static __thread int t_is_bg_loader;
+static volatile int g_vita_xmv_threads;
+#endif
 static void guest_thread_forget(uint32_t exit_status)
 {
+#if defined(__vita__)
+    if (t_is_xmv_decoder) {
+        t_is_xmv_decoder = 0;
+        if (__atomic_sub_fetch(&g_vita_xmv_threads, 1, __ATOMIC_RELAXED) < 0)
+            __atomic_store_n(&g_vita_xmv_threads, 0, __ATOMIC_RELAXED);
+    }
+#endif
     DWORD tid = GetCurrentThreadId();
     int i;
     AcquireSRWLockExclusive(&s_guest_threads_lock);
@@ -777,7 +789,11 @@ static int gil_eager(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("RECOMP_GIL_EAGER");
+#if defined(__vita__)
+        on = !e || *e != '0';
+#else
         on = e && *e == '1';
+#endif
         if (on)
             fprintf(stderr, "  [THREAD] guest lock handed over by priority (RECOMP_GIL_EAGER)\n");
     }
@@ -789,8 +805,18 @@ static int s_gil_holder_prio;               /* under s_gil_cs */
 static volatile LONG s_gil_owner_tid;       /* 0 = free; under s_gil_cs */
 static int s_gil_waiting[GIL_PRIOS];        /* waiters per priority, under s_gil_cs */
 
+extern volatile int g_vita_pvideo_active;
+extern volatile int g_vita_ffmpeg_playing;
 static int gil_prio_now(void)
 {
+#if defined(__vita__)
+    if (g_vita_pvideo_active || g_vita_xmv_threads > 0 || g_vita_ffmpeg_playing) {
+        if (t_is_xmv_decoder) return 28;
+        if (t_is_bg_loader) return 0;
+        return t_gil_main ? 2 : 10;
+    }
+    if (t_gil_main) return 18;
+#endif
     int p = GetThreadPriority(GetCurrentThread()) + 16;
     return p < 0 ? 0 : p >= GIL_PRIOS ? GIL_PRIOS - 1 : p;
 }
@@ -833,6 +859,19 @@ static void gil_lock(void)
         if (waits == 0)
             GIL_LOG("lock: step D contended, ticket %llu waits for serving %llu",
                     (unsigned long long)me, (unsigned long long)s_gil_serving);
+#if defined(__vita__)
+        /* While PVIDEO is active, non-XMV threads yield aggressively to let
+         * the XMV decoder thread get the lock and run at full speed. */
+        if ((g_vita_pvideo_active || g_vita_xmv_threads > 0 || g_vita_ffmpeg_playing) && !t_is_xmv_decoder) {
+            LeaveCriticalSection(&s_gil_cs);
+            sceKernelDelayThread(t_is_bg_loader ? 25000 : 12000);
+            EnterCriticalSection(&s_gil_cs);
+            if (++waits == 1000 || waits % 60000 == 0)
+                GIL_LOG("lock: pvideo throttle %u ms (nonxmv), ticket %llu serving %llu",
+                        waits, (unsigned long long)me, (unsigned long long)s_gil_serving);
+            continue;
+        }
+#endif
         if (!SleepConditionVariableCS(&s_gil_cv, &s_gil_cs, 1))
             g_gil_contended = 1;           /* 1 ms and still waiting */
         if (++waits == 1000 || waits % 60000 == 0)
@@ -958,6 +997,14 @@ void recomp_preempt(void)
 {
     if (t_gil_depth <= 0 || t_gil_nopreempt || xbox_thread_holds_dispatch())
         return;
+#if defined(__vita__)
+    if ((g_vita_pvideo_active || g_vita_xmv_threads > 0 || g_vita_ffmpeg_playing) && t_is_bg_loader) {
+        int d = xbox_gil_suspend();
+        sceKernelDelayThread(25000);
+        xbox_gil_resume(d);
+        return;
+    }
+#endif
     recomp_spin_yield();
 }
 
@@ -1020,6 +1067,12 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     g_is_spawned_thread = 1;
     g_esp = s->stack_top;
     g_thread_stack_top = s->stack_top;
+#if defined(__vita__)
+    t_is_xmv_decoder = (ctx1 == 0x000DFDA0u) ? 1 : 0;
+    t_is_bg_loader   = (ctx1 == 0x00226710u) ? 1 : 0;
+    if (t_is_xmv_decoder)
+        __atomic_add_fetch(&g_vita_xmv_threads, 1, __ATOMIC_RELAXED);
+#endif
     {
         uint32_t tib = s->tib ? s->tib : xbox_AllocThreadTib();
         if (tib)

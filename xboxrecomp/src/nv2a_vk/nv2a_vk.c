@@ -4572,7 +4572,9 @@ static const Nv2aBackend s_backend = {
 void nv2a_vk_install(void)
 {
     extern void (*g_nv2a_overlay_tick)(void);
+#if !defined(__vita__)
     g_nv2a_overlay_tick = nv2a_vk_overlay_tick;
+#endif
     nv2a_backend_register(&s_backend);
     fprintf(stderr, "[BOOT] NV2A Vulkan renderer registered\n");
 }

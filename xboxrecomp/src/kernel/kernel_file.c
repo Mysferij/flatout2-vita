@@ -943,6 +943,15 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     }
 
     *FileHandle = w32_open_handle(fd, host_path);
+#if defined(__vita__)
+    {
+        size_t plen = strlen(host_path);
+        if (plen >= 4 && strcasecmp(host_path + plen - 4, ".xmv") == 0) {
+            extern char g_vita_last_xmv_path[512];
+            snprintf(g_vita_last_xmv_path, sizeof(g_vita_last_xmv_path), "%s", host_path);
+        }
+    }
+#endif
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -1068,7 +1077,7 @@ NTSTATUS __stdcall xbox_NtReadFile(
                         keep = 0;
                     }
                 }
-                size_t want_ra = (keep > 0) ? (VITA_RA_SIZE - keep) : (128u * 1024u);
+                size_t want_ra = (keep > 0) ? (VITA_RA_SIZE - keep) : (512u * 1024u);
                 if (want_ra < (size_t)Length) want_ra = (size_t)Length;
                 if (want_ra > VITA_RA_SIZE - keep) want_ra = VITA_RA_SIZE - keep;
                 int gd = xbox_gil_suspend();

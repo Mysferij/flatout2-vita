@@ -196,6 +196,8 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
         LONGLONG relative_100ns = -Interval->QuadPart;
 #if defined(__vita__)
         if (relative_100ns > 0 && relative_100ns <= 100000LL) {
+            extern int xbox_gil_suspend(void); extern void xbox_gil_resume(int);
+            int gd = xbox_gil_suspend();
             xbox_kernel_busy(-1);
             if (!Alertable) {
                 sceKernelDelayThread(250);
@@ -204,6 +206,7 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
                 sceKernelDelayThread(250);
             }
             xbox_kernel_busy(1);
+            xbox_gil_resume(gd);
             return STATUS_SUCCESS;
         }
 #endif

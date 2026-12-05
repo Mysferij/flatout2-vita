@@ -385,6 +385,8 @@ int xa2_init(void)
 
 void xa2_shutdown(void)
 {
+    extern volatile int g_vita_ffmpeg_playing;
+    if (g_vita_ffmpeg_playing) return;
     if (!g_sdla_dev) return;
     SDL_CloseAudioDevice(g_sdla_dev);
     g_sdla_dev = 0;
@@ -528,7 +530,8 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
                     apu_output_safety(s_aud_q[slot], out_b, cnt);
                     s_aud_r = r + 1u;
                     if (g_sdla_dev)
-                        SDL_QueueAudio(g_sdla_dev, out_b, (Uint32)(cnt * sizeof(int16_t)));
+                        { extern volatile int g_vita_ffmpeg_playing; if (g_vita_ffmpeg_playing) { sceKernelDelayThread(10000); continue; } }
+    SDL_QueueAudio(g_sdla_dev, out_b, (Uint32)(cnt * sizeof(int16_t)));
                 }
                 return 0;
             }

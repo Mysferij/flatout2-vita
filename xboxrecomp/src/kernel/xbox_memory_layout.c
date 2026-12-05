@@ -539,6 +539,11 @@ static struct {
 } g_mmio[XBOX_MAX_MMIO_HANDLERS];
 static int g_mmio_count;
 
+/* Absolute guest address of PVIDEO buffer 0, recorded from the first BUFFER or
+ * STOP write. The HAL's block base is whatever the device stored at +0x934;
+ * this avoids hard-coding it. 0 = not seen yet. */
+volatile uint32_t g_nv2a_pvideo_buf_va;
+
 int xbox_MmioRegister(uint32_t lo, uint32_t hi,
                       uint32_t (*read)(void *, uint32_t, unsigned),
                       void (*write)(void *, uint32_t, uint32_t, unsigned),
@@ -573,6 +578,25 @@ void xbox_mmio_write(uint32_t va, uint32_t val, unsigned size)
 {
     int i;
     volatile uint8_t *p;
+
+    {
+        /* Diagnostic: PVIDEO buffer 0 registers all end in these offsets, so
+         * logging them reveals which block base the title writes to. The
+         * BUFFER/STOP writes also record the exact address for the overlay. */
+        static int pv_log;
+        uint32_t off = va & 0xFFFFu;
+        if (off == 0x8700u && (val & 1u))
+            __atomic_store_n(&g_nv2a_pvideo_buf_va, va, __ATOMIC_RELEASE);
+        else if (off == 0x8704u && (val & 1u))
+            __atomic_store_n(&g_nv2a_pvideo_buf_va, va - 4u, __ATOMIC_RELEASE);
+        if (pv_log < 120 &&
+            (off == 0x8700u || off == 0x8704u || off == 0x8920u ||
+             off == 0x8950u || off == 0x8958u || off == 0x8B00u)) {
+            pv_log++;
+            fprintf(stderr, "[PVIDEO] wr va=0x%08X val=0x%08X size=%u\n",
+                    va, val, size);
+        }
+    }
 
     for (i = 0; i < g_mmio_count; i++)
         if (va >= g_mmio[i].lo && va < g_mmio[i].hi) {
@@ -1605,7 +1629,22 @@ void (*g_nv2a_overlay_tick)(void);
 
 static void pvideo_tick(volatile uint32_t *regs)
 {
-    volatile uint32_t *stop = (volatile uint32_t *)((char *)regs + NV2A_PVIDEO_STOP);
+    uint32_t bva = __atomic_load_n(&g_nv2a_pvideo_buf_va, __ATOMIC_ACQUIRE);
+    volatile uint32_t *buf, *stop;
+
+    if (bva) {
+        buf  = (volatile uint32_t *)guest_host_addr(bva);
+        stop = (volatile uint32_t *)guest_host_addr(bva + 4u);
+        if (buf && stop && (*stop & 1u)) {
+            static int logged;
+            *buf = 0;
+            *stop = 0;
+            if (logged++ < 20)
+                fprintf(stderr, "[PVIDEO] stop handled va=0x%08X\n", bva);
+        }
+        return;
+    }
+    stop = (volatile uint32_t *)((char *)regs + NV2A_PVIDEO_STOP);
     if (*stop & 1u) {
         *(volatile uint32_t *)((char *)regs + NV2A_PVIDEO_BUFFER) = 0;
         *stop = 0;
