@@ -2966,3 +2966,155 @@ void xbox_OhciTick(void) {}
  * [usbd] lines silent. Matches the int(void) declarations in ohci.h and
  * kernel_bridge.c. */
 int xbox_usbd_trace_take(void) { return 0; }
+
+/* Bridge original lifted symbols from /root/fo2x/gen/ */
+extern void sub_001E62E0_orig(void);
+void sub_001E62E0(void) { sub_001E62E0_orig(); }
+extern void sub_00219EAC_orig(void);
+void sub_00219EAC(void) { sub_00219EAC_orig(); }
+extern void sub_001A22B0_orig(void);
+void sub_001A22B0(void) { sub_001A22B0_orig(); }
+extern void sub_00221B4F_orig(void);
+void sub_00221B4F(void) { sub_00221B4F_orig(); }
+
+extern void sub_001AC950_orig(void);
+void sub_001AC950(void) { sub_001AC950_orig(); }
+
+/* Fast native C sub_00170470 (ProceduralSky pixel shader): replaces 600 lines of emulated SSE/x87 */
+extern void sub_001C24A0(void);
+extern void sub_00193940(void);
+extern void sub_00170310(void);
+
+static inline float sky_rand_jitter(RecompRegs *R, float scale)
+{
+    uint32_t cnt = MEM32(0x32AC84u) - 1u;
+    MEM32(0x32AC84u) = cnt;
+    if ((int32_t)cnt <= 0) {
+        R->r_esp -= 4u;
+        MEM32(R->r_esp) = 0x32AC80u;
+        R->r_esp -= 4u;
+        MEM32(R->r_esp) = 0x00170501u;
+        sub_001C24A0();
+        R->r_esp += 4u;
+    }
+    uint32_t ptr = MEM32(0x32AC88u);
+    uint32_t y = MEM32(ptr);
+    MEM32(0x32AC88u) = ptr + 4u;
+    y ^= (y >> 11);
+    y ^= (y << 7) & 0x9D2C5680u;
+    y ^= (y << 15) & 0xEFC60000u;
+    y ^= (y >> 18);
+    double d = (double)y * (double)MEMF(0x2DFC28u) - 1.0;
+    return (float)(d * (double)scale);
+}
+
+void sub_00170470(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t sp = R->r_esp;
+    uint32_t sky = R->r_ecx;
+    uint32_t dir_va = MEM32(sp + 4u);
+    uint32_t out_n_va = MEM32(sp + 8u);
+    uint32_t out_col_va = MEM32(sp + 12u);
+
+    float dx = MEMF(dir_va + 0u);
+    float dy = MEMF(dir_va + 4u);
+    float dz = MEMF(dir_va + 8u);
+    float jitter_scale = MEMF(sky + 0x1D24u);
+    float c1 = MEMF(sky + 0x1D28u);
+
+    float nx = dx, ny = dy, nz = dz;
+    if (dy > 0.0f) {
+        float jx = sky_rand_jitter(R, jitter_scale);
+        float jy = sky_rand_jitter(R, jitter_scale);
+        float jz = sky_rand_jitter(R, jitter_scale);
+        float inv_len = 1.0f / sqrtf(jx * jx + jy * jy + jz * jz + 1.0f);
+        float ux = jx * inv_len;
+        float uy = inv_len;
+        float uz = jz * inv_len;
+        float w = 1.0f - c1;
+        nx = dx * c1 + ux * w;
+        ny = dy * c1 + uy * w;
+        nz = dz * c1 + uz * w;
+        float nlen = 1.0f / sqrtf(nx * nx + ny * ny + nz * nz);
+        nx *= nlen; ny *= nlen; nz *= nlen;
+    }
+
+    float p1 = (float)pow(MEMD(0x3152A8u), MEMD(0x2E0BD8u));
+    float p2 = (float)pow(MEMD(0x3152A0u), MEMD(0x2E0BD8u));
+    float a_term = 1.0f - fabsf(p2 / p1);
+    float p3 = (float)pow(MEMD(0x315298u), MEMD(0x2E0BD8u));
+    float k = (1.0f - p3) * (a_term * MEMF(0x2DF2B8u));
+
+    R->r_esp = sp - 12u;
+    uint32_t lvec_va = R->r_esp;
+    R->r_eax = lvec_va;
+    R->r_esp -= 4u;
+    MEM32(R->r_esp) = 0x0017080Eu;
+    sub_00193940();
+    float lx = MEMF(lvec_va + 0u) + dx;
+    float ly = MEMF(lvec_va + 4u) + dy;
+    float lz = MEMF(lvec_va + 8u) + dz;
+    float l_inv = 1.0f / sqrtf(lx * lx + ly * ly + lz * lz);
+    float dot = (lx * nx + ly * ny + lz * nz) * l_inv;
+    if (dot < 0.0f) dot = 0.0f;
+    float sun = (float)pow((double)dot, MEMD(0x315290u)) * MEMF(sky + 0x1AF4u);
+
+    float r = (MEMF(sky + 0x19E0u) * sun + k * nx) * a_term;
+    float g = (MEMF(sky + 0x19E4u) * sun + k * ny) * a_term;
+    float b = (MEMF(sky + 0x19E8u) * sun + k * nz) * a_term;
+
+    float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+    float alpha = c1;
+    if (dy >= 0.0f) {
+        uint32_t tmp_sp = sp - 44u;
+        MEMF(tmp_sp + 0u) = nx;
+        MEMF(tmp_sp + 4u) = ny;
+        MEMF(tmp_sp + 8u) = nz;
+        MEMF(tmp_sp + 12u) = dx;
+        MEMF(tmp_sp + 16u) = dy;
+        MEMF(tmp_sp + 20u) = dz;
+        MEM32(tmp_sp + 24u) = 0x3F40001Fu;
+        uint32_t nout_va = tmp_sp + 28u;
+        R->r_eax = nout_va;
+        R->r_esp = tmp_sp - 4u;
+        MEM32(R->r_esp) = 0x0017099Cu;
+        sub_00170310();
+        float nv = -MEMF(nout_va + 4u);
+        float inv_nv = 1.0f - nv;
+        float t0 = MEMF(sky + 0x1D1Cu);
+        float t = (MEMF(sky + 0x1D20u) - t0) * nv + t0;
+        float f = (1.0f - t) * (1.0f - dx);
+        cr = (MEMF(sky + 0x1D04u) * nv + MEMF(sky + 0x1D10u) * inv_nv) * f;
+        cg = (MEMF(sky + 0x1D08u) * nv + MEMF(sky + 0x1D14u) * inv_nv) * f;
+        cb = (MEMF(sky + 0x1D0Cu) * nv + MEMF(sky + 0x1D18u) * inv_nv) * f;
+        alpha = 1.0f - t * (1.0f - dx);
+    }
+
+    float thresh = cosf(dz * MEMF(0x315288u)) + cosf(dx * MEMF(0x315284u) - MEMF(0x2DF7A8u));
+    thresh = thresh * MEMF(0x2E0518u) + MEMF(0x315280u);
+    if (dy > thresh) {
+        float sc = dy / thresh;
+        alpha *= sc;
+        r *= sc;
+        g *= sc;
+        b *= sc;
+    }
+
+    r += cr; g += cg; b += cb;
+    if (r < 0.0f) r = 0.0f; else if (r > 1.0f) r = 1.0f;
+    if (g < 0.0f) g = 0.0f; else if (g > 1.0f) g = 1.0f;
+    if (b < 0.0f) b = 0.0f; else if (b > 1.0f) b = 1.0f;
+    if (alpha < 0.0f) alpha = 0.0f; else if (alpha > 1.0f) alpha = 1.0f;
+
+    uint32_t ir = (uint32_t)(int32_t)(r * 255.0f) & 0xFFu;
+    uint32_t ig = (uint32_t)(int32_t)(g * 255.0f) & 0xFFu;
+    uint32_t ib = (uint32_t)(int32_t)(b * 255.0f) & 0xFFu;
+    uint32_t ia = (uint32_t)(int32_t)(alpha * 255.0f) & 0xFFu;
+    MEM32(out_col_va) = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+    MEMF(out_n_va + 0u) = nx;
+    MEMF(out_n_va + 4u) = ny;
+    MEMF(out_n_va + 8u) = nz;
+
+    R->r_esp = sp + 16u;
+}
