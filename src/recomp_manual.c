@@ -2203,6 +2203,7 @@ void recomp_unimpl(const char *text, uint32_t va)
 extern void sub_000DFDC0_gen(void); void sub_000DFDC0(void) { sub_000DFDC0_gen(); }
 #include "fo2_ffmpeg_xmv.h"
 extern void sub_000E0280_gen(void);
+void fo2_start_menu_bg_mkv(const char *xmv_path);
 void sub_000E0280(void)
 {
 #if defined(__vita__)
@@ -2229,9 +2230,25 @@ void sub_000E0280(void)
         }
     }
 #endif
+    {
+        RecompRegs *R = recomp_get_regs();
+        uint32_t p_va = MEM32(R->r_esp + 4u);
+        if (p_va >= 0x10000u && p_va < 0x84000000u) {
+            const char *vp = (const char *)g_xbox_mem_offset + p_va;
+            if (strstr(vp, "bg_mainn") || strstr(vp, "BG_MAINN")) {
+                fo2_start_menu_bg_mkv("ux0:data/fo2x/game/data/video/bg_mainn.mkv");
+            }
+        }
+    }
     sub_000E0280_gen();
 }
-extern void sub_000E0460_gen(void); void sub_000E0460(void) { sub_000E0460_gen(); }
+extern void sub_000E0460_gen(void);
+void sub_000E0460(void) {
+#if defined(__vita__)
+    fo2_stop_bg_xmv_if_running();
+#endif
+    sub_000E0460_gen();
+}
 extern void sub_000E05F0_gen(void); void sub_000E05F0(void) { sub_000E05F0_gen(); }
 extern void sub_000E0730_gen(void); void sub_000E0730(void) { sub_000E0730_gen(); }
 extern void sub_000E0CB0_gen(void); void sub_000E0CB0(void) { sub_000E0CB0_gen(); }
@@ -2970,8 +2987,6 @@ int xbox_usbd_trace_take(void) { return 0; }
 /* Bridge original lifted symbols from /root/fo2x/gen/ */
 extern void sub_001E62E0_orig(void);
 void sub_001E62E0(void) { sub_001E62E0_orig(); }
-extern void sub_00219EAC_orig(void);
-void sub_00219EAC(void) { sub_00219EAC_orig(); }
 extern void sub_001A22B0_orig(void);
 void sub_001A22B0(void) { sub_001A22B0_orig(); }
 extern void sub_00221B4F_orig(void);
@@ -3118,3 +3133,17 @@ void sub_00170470(void)
 
     R->r_esp = sp + 16u;
 }
+
+/* Bridge original lifted symbols from /root/fo2x/gen/ */
+
+#if defined(__vita__)
+void fo2_start_menu_bg_mkv(const char *xmv_path)
+{
+    char mkv[512];
+    snprintf(mkv, sizeof(mkv), "%s", xmv_path);
+    size_t n = strlen(mkv);
+    if (n >= 4 && strcasecmp(mkv + n - 4, ".xmv") == 0)
+        strcpy(mkv + n - 4, ".mkv");
+    fo2_play_xmv_native_ffmpeg(mkv);
+}
+#endif

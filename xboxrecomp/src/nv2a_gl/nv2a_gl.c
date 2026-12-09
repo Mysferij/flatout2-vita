@@ -202,6 +202,9 @@ static int s_watch_hit;
 #if defined(__vita__)
 static uint32_t vita_next_pow2(uint32_t v);
 #endif
+static volatile int s_ovl_active;
+static volatile int s_vita_bg_mkv_active;
+static volatile uint32_t s_ovl_fmt;
 static GlSurf *surf_find(uint32_t va)
 {
     int i;
@@ -1108,13 +1111,18 @@ static GLuint vita_fallback_program(void)
         "uniform vec2 u_aa;\n"
         "uniform int u_xform;\n"
         "uniform vec2 u_tscale0;\n"
+        "uniform int u_is_rect;\n"
+        "uniform vec4 u_vcol;\n"
         "varying lowp vec4 vD0;\n"
         "varying mediump vec2 vT0;\n"
         "void main() {\n"
-        "    vD0 = dot(v1.rgb, v1.rgb) < 1e-6 ? vec4(1.0) : clamp(v1, 0.0, 1.0);\n"
+        "    vD0 = clamp(v1, 0.0, 1.0);\n"
         "    vec2 raw = abs(v2.w) > 1e-8 ? v2.xy / v2.w : v2.xy;\n"
-        "    vec2 ts = (u_tscale0.x > 0.0 && u_tscale0.y > 0.0) ? u_tscale0 : vec2(1.0);\n"
-        "    vT0 = (abs(raw.x) > 1.5 || abs(raw.y) > 1.5) ? (raw * ts) : raw;\n"
+        "    if (u_is_rect != 0) {\n"
+        "        vT0 = raw * u_tscale0;\n"
+        "    } else {\n"
+        "        vT0 = raw;\n"
+        "    }\n"
         "    if (u_xform == 0) {\n"
         "        vec3 s = vec3(v0.xy * u_aa, v0.z);\n"
         "        gl_Position = vec4(s.x * u_surf.x - 1.0, 1.0 - s.y * u_surf.y, 0.0, 1.0);\n"
@@ -1128,14 +1136,21 @@ static GLuint vita_fallback_program(void)
         "varying mediump vec2 vT0;\n"
         "uniform sampler2D t0;\n"
         "uniform lowp int u_has_tex;\n"
+        "uniform lowp int u_atest;\n"
+        "uniform lowp vec4 u_tint;\n"
+        "uniform lowp int u_use_tint;\n"
         "void main() {\n"
+        "    lowp vec4 base_col = (u_use_tint != 0) ? u_tint : vD0;\n"
+        "    lowp vec4 res;\n"
         "    if (u_has_tex != 0) {\n"
         "        lowp vec4 tx = texture2D(t0, vT0);\n"
-        "        lowp vec3 col = dot(vD0.rgb, vD0.rgb) < 0.05 ? vec3(1.0) : vD0.rgb;\n"
-        "        gl_FragColor = vec4(tx.rgb * col, tx.a);\n"
+        "        if (u_use_tint == 0 && dot(vD0, vD0) < 1e-5) base_col = vec4(1.0);\n"
+        "        res = tx * base_col;\n"
         "    } else {\n"
-        "        gl_FragColor = vD0;\n"
+        "        res = base_col;\n"
         "    }\n"
+        "    if (u_atest != 0 && res.a < 0.05) discard;\n"
+        "    gl_FragColor = res;\n"
         "}\n";
     GLuint vs = compile(GL_VERTEX_SHADER, &vsrc, 1);
     GLuint fs = compile(GL_FRAGMENT_SHADER, &fsrc, 1);
@@ -1615,7 +1630,18 @@ static void apply_state(const uint32_t *r, int has_depth, const GlSurf *s)
     if (r[0x304 / 4]) {
         float bc[4];
         glEnable(GL_BLEND);
+#if defined(__vita__)
+        {
+            GLenum sf = r[0x344 / 4], df = r[0x348 / 4];
+            if (sf == 0x8001u || sf == 0x8003u) sf = GL_SRC_ALPHA;
+            else if (sf == 0x8002u || sf == 0x8004u) sf = GL_ONE_MINUS_SRC_ALPHA;
+            if (df == 0x8001u || df == 0x8003u) df = GL_SRC_ALPHA;
+            else if (df == 0x8002u || df == 0x8004u) df = GL_ONE_MINUS_SRC_ALPHA;
+            glBlendFunc(sf, df);
+        }
+#else
         glBlendFunc(r[0x344 / 4], r[0x348 / 4]);
+#endif
         glBlendEquation(blend_eq(r[0x350 / 4]));
         argb_vec4(r[0x34C / 4], bc);
         #if !defined(__vita__)
@@ -2045,6 +2071,7 @@ static int upload_vertices(const Nv2aRawBatch *b)
 
 #endif
 }
+static int ovl_draw_layer2_into_fbo(GlSurf *s);
 static void gl_draw_raw(const Nv2aRawBatch *b)
 {
     GlSurf *s;
@@ -2203,10 +2230,30 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
         }
 #if defined(__vita__)
         {
+            uint32_t fmt0 = (r[0x1B04 / 4] >> 8) & 0xFF;
+            int has_t = ((r[0x1B0C / 4] & 0x40000000u) && r[0x1B00 / 4]) ? 1 : 0;
+            int is_rect = (has_t && !tex_size_from_format(fmt0)) ? 1 : 0;
             GLint loc_ts0 = glGetUniformLocation(p->prog, "u_tscale0");
             if (loc_ts0 >= 0) glUniform2fv(loc_ts0, 1, &tscale[0][0]);
+            GLint loc_rect = glGetUniformLocation(p->prog, "u_is_rect");
+            if (loc_rect >= 0) glUniform1i(loc_rect, is_rect);
             GLint loc_ht = glGetUniformLocation(p->prog, "u_has_tex");
-            if (loc_ht >= 0) glUniform1i(loc_ht, (r[0x1B0C / 4] & 0x40000000u) ? 1 : 0);
+            if (loc_ht >= 0) glUniform1i(loc_ht, has_t);
+            GLint loc_at = glGetUniformLocation(p->prog, "u_atest");
+            if (loc_at >= 0) glUniform1i(loc_at, r[0x300 / 4] ? 1 : 0);
+            GLint loc_tint = glGetUniformLocation(p->prog, "u_tint");
+            GLint loc_utint = glGetUniformLocation(p->prog, "u_use_tint");
+            if (loc_tint >= 0 && loc_utint >= 0) {
+                int use_t = 0;
+                float tint[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                /* Если нет текстуры или нет атрибута цвета v1 (bit 3 in attr_present) — берем цвет из константы c0[0] */
+                if (!(b->attr_present & (1u << 3))) {
+                    memcpy(tint, c0[0], 16);
+                    use_t = 1;
+                }
+                glUniform1i(loc_utint, use_t);
+                glUniform4fv(loc_tint, 1, tint);
+            }
         }
 #endif
     }
@@ -2889,6 +2936,8 @@ static void ovl_draw_plain(void)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     ovl_quad_draw();
+    active_unit(0);
+    tex_bind_forget();
 }
 
 void nv2a_gl_present_rgba(const uint8_t *rgba, uint32_t w, uint32_t h)
@@ -3015,6 +3064,130 @@ void nv2a_gl_present_yuv420(const uint8_t *y_p, int y_stride,
     vglSwapBuffers(GL_FALSE);
 }
 
+
+void nv2a_gl_push_bg_yuv420(const uint8_t *y_p, int y_stride,
+                            const uint8_t *u_p, int u_stride,
+                            const uint8_t *v_p, int v_stride,
+                            uint32_t w, uint32_t h)
+{
+    int idx;
+    uint32_t x, y;
+    if (!y_p || !u_p || !v_p || !w || !h || w > 2048 || h > 2048) return;
+    pthread_mutex_lock(&s_ovl_lock);
+    idx = (s_ovl_front == 0) ? 1 : 0;
+    if (s_ovl_busy[idx]) { pthread_mutex_unlock(&s_ovl_lock); return; }
+    s_ovl_busy[idx] = 1;
+    pthread_mutex_unlock(&s_ovl_lock);
+
+    if (s_ovl_cap[idx] < (size_t)w * h * 4u) {
+        free(s_ovl_buf[idx]);
+        s_ovl_cap[idx] = (size_t)w * h * 4u;
+        s_ovl_buf[idx] = (uint32_t *)malloc(s_ovl_cap[idx]);
+        if (!s_ovl_buf[idx]) {
+            s_ovl_cap[idx] = 0;
+            pthread_mutex_lock(&s_ovl_lock); s_ovl_busy[idx] = 0; pthread_mutex_unlock(&s_ovl_lock);
+            return;
+        }
+    }
+
+    for (y = 0; y < h; y++) {
+        const uint8_t *yr = y_p + (size_t)y * (size_t)y_stride;
+        const uint8_t *ur = u_p + (size_t)(y >> 1) * (size_t)u_stride;
+        const uint8_t *vr = v_p + (size_t)(y >> 1) * (size_t)v_stride;
+        uint32_t *dst = s_ovl_buf[idx] + (size_t)y * w;
+        for (x = 0; x < w; x++) {
+            int Y = ((int)yr[x] - 16) * 298;
+            int U = (int)ur[x >> 1] - 128;
+            int V = (int)vr[x >> 1] - 128;
+            int r = (Y + 409 * V + 128) >> 8;
+            int g = (Y - 100 * U - 208 * V + 128) >> 8;
+            int b = (Y + 516 * U + 128) >> 8;
+            r = r < 0 ? 0 : (r > 255 ? 255 : r);
+            g = g < 0 ? 0 : (g > 255 ? 255 : g);
+            b = b < 0 ? 0 : (b > 255 ? 255 : b);
+            dst[x] = 0xFF000000u | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+        }
+    }
+
+    pthread_mutex_lock(&s_ovl_lock);
+    s_ovl_busy[idx] = 0;
+    s_ovl_front = idx;
+    s_ovl_bw = w;
+    s_ovl_bh = h;
+    s_ovl_fmt = (1u << 20);
+    s_ovl_key = 0x000000u;
+    s_overlay_flip = 0;
+    __atomic_store_n(&s_vita_bg_mkv_active, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_ovl_active, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&s_ovl_gen, 1u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&s_ovl_lock);
+}
+
+void nv2a_gl_stop_bg(void) { __atomic_store_n(&s_vita_bg_mkv_active, 0, __ATOMIC_RELEASE); __atomic_store_n(&s_ovl_active, 0, __ATOMIC_RELEASE); }
+
+static uint32_t s_bg_drawn_frame = 0xFFFFFFFFu;
+
+static int ovl_draw_layer2_into_fbo(GlSurf *s)
+{
+    if (!s || !s->fbo || !__atomic_load_n(&s_ovl_active, __ATOMIC_ACQUIRE) || !(s_ovl_fmt & (1u << 20)))
+        return 0;
+    if (s_bg_drawn_frame == s_frame)
+        return 0;
+    s_bg_drawn_frame = s_frame;
+    ovl_upload();
+    if (!s_ovl_tex)
+        return 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    glViewport(0, 0, (GLsizei)s->w, (GLsizei)s->h);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glColorMask(1, 1, 1, 1);
+    {
+        static GLuint prog2;
+        if (!prog2) {
+            const char *pvs = "attribute vec2 aP; attribute vec2 aT; varying vec2 vT; void main(){ vT=aT; gl_Position=vec4(aP,0.0,1.0); }";
+            const char *pfs = "precision mediump float; varying vec2 vT; uniform sampler2D uS; void main(){ gl_FragColor=texture2D(uS, vT); }";
+            prog2 = ovl_link_prog(pvs, pfs);
+            if (!prog2) return 0;
+            glUseProgram(prog2);
+            glUniform1i(glGetUniformLocation(prog2, "uS"), 0);
+        }
+        glUseProgram(prog2);
+        s_cur_prog = prog2;
+        active_unit(0);
+        bind_tex(s_ovl_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        {
+            /* Into FBO (bottom-up): row 0 of video goes to top (y=+1, v=0) */
+            float qv[16] = {
+                -1.0f, -1.0f, 0.0f, 1.0f,
+                 1.0f, -1.0f, 1.0f, 1.0f,
+                -1.0f,  1.0f, 0.0f, 0.0f,
+                 1.0f,  1.0f, 1.0f, 0.0f
+            };
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glEnableVertexAttribArray(0);
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, qv);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, qv + 2);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDisableVertexAttribArray(0);
+            glDisableVertexAttribArray(1);
+            s_attr_on = 0;
+            glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+        }
+        tex_bind_forget();
+    }
+    state_dirty();
+    return 1;
+}
+ 
+
 void nv2a_gl_stop_rgba(void)
 {
     __atomic_store_n(&s_ovl_active, 0, __ATOMIC_RELEASE);
@@ -3044,8 +3217,8 @@ static void ovl_draw_keyed(GLuint surf_tex, float u1, float v1, uint32_t key)
                           "uniform sampler2D uS; uniform sampler2D uV;"
                           "uniform vec2 uSV; uniform vec3 uKey;"
                           "void main(){ vec4 b=texture2D(uS, vec2(vT.x*uSV.x, (1.0-vT.y)*uSV.y));"
-                          " if (distance(b.rgb, uKey) > 0.02) discard;"
-                          " gl_FragColor=texture2D(uV, vT); }";
+                          " vec4 v=texture2D(uV, vT);"
+                          " gl_FragColor = (distance(b.rgb, uKey) <= 0.001) ? v : b; }";
         prog = ovl_link_prog(pvs, pfs);
         if (!prog)
             return;
@@ -3072,6 +3245,7 @@ static void ovl_draw_keyed(GLuint surf_tex, float u1, float v1, uint32_t key)
                 (float)((key >> 16) & 0xFFu) / 255.0f,
                 (float)((key >> 8) & 0xFFu) / 255.0f,
                 (float)(key & 0xFFu) / 255.0f);
+    active_unit(0);
     ovl_quad_draw();
     active_unit(0);
 }
@@ -3098,6 +3272,8 @@ static void nv2a_gl_overlay_tick(void)
     if (!pv)
         return;
     if (!(pv[0x700 / 4] & 1u)) {
+        if (__atomic_load_n(&s_vita_bg_mkv_active, __ATOMIC_ACQUIRE))
+            return;
         __atomic_store_n(&s_ovl_active, 0, __ATOMIC_RELEASE);
         g_vita_pvideo_active = 0;
         __atomic_store_n(&s_ovl_run, 0, __ATOMIC_RELEASE);
@@ -3221,6 +3397,11 @@ static void gl_flip(void)
             if (dump_every <= 0) dump_every = 60;
         }
     }
+#if defined(__vita__)
+    if (!s_drew_any && s && s->tex && __atomic_load_n(&s_ovl_active, __ATOMIC_ACQUIRE) && (s_ovl_fmt & (1u << 20))) {
+        return;
+    }
+#endif
     if (!s || !s_drew_any) {
         /* Nothing to show yet -- no surface, or only cleared ones (a title
          * clears to black long before its first frame): the host's
@@ -3278,10 +3459,12 @@ static void gl_flip(void)
      * creation size). */
 #if defined(__vita__)
     ww = 960; wh = 544;
-    for (int si = 0; si < GL_MAX_SURF; si++) {
-        if (s_surf[si].tex && s_surf[si].w >= 1280 && s_surf[si].h >= 480) {
-            s = &s_surf[si];
-            break;
+    if (!s || !s->tex || s->w < 640 || s->h < 480) {
+        for (int si = 0; si < GL_MAX_SURF; si++) {
+            if (s_surf[si].tex && s_surf[si].w >= 1280 && s_surf[si].h >= 480) {
+                s = &s_surf[si];
+                break;
+            }
         }
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -3331,19 +3514,20 @@ static void gl_flip(void)
             glEnableVertexAttribArray(1);
             glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, qv);
             glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, qv + 2);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-            glDisableVertexAttribArray(0);
-            glDisableVertexAttribArray(1);
-            s_attr_on = 0;
-            glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
-            if (s_ovl_active && s_ovl_tex) {
-                if (!s_overlay_flip && (s_ovl_fmt & (1u << 20))) {
-                    /* Menu background: video under the title's UI. */
-                    ovl_draw_keyed(s->tex, u1, v1, s_ovl_key);
-                } else {
-                    /* A movie: cover whatever the surface still holds. */
+            if (s_ovl_active && s_ovl_tex && !s_overlay_flip && (s_ovl_fmt & (1u << 20))) {
+                glDisableVertexAttribArray(0);
+                glDisableVertexAttribArray(1);
+                s_attr_on = 0;
+                glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+                ovl_draw_keyed(s->tex, u1, v1, 0x000000u);
+            } else {
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                glDisableVertexAttribArray(0);
+                glDisableVertexAttribArray(1);
+                s_attr_on = 0;
+                glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+                if (s_ovl_active && s_ovl_tex)
                     ovl_draw_plain();
-                }
             }
         }
     }
