@@ -1885,6 +1885,17 @@ static void apply_state(const uint32_t *r, int has_depth, const GlSurf *s)
     s_st = want;
     s_st_valid = 1;
 
+    {
+        static int st_logged = 0;
+        if (st_logged < 25 && s && s->w == 1280 && r[0x30C / 4]) {
+            st_logged++;
+            fprintf(stderr, "[ST3D] #%d blend=%u(0x%X->0x%X) depth=%u(func=0x%X mask=%u) cull=%u(face=0x%X front=0x%X) zmax=0x%X\n",
+                    st_logged, r[0x304/4], r[0x344/4], r[0x348/4],
+                    r[0x30C/4], r[0x354/4], r[0x35C/4],
+                    r[0x308/4], r[0x39C/4], r[0x3A0/4], r[0x208/4]);
+            fflush(stderr);
+        }
+    }
     if (r[0x304 / 4]) {
         float bc[4];
         glEnable(GL_BLEND);
@@ -2583,7 +2594,7 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     }
     surf[0] = 2.0f / (float)s->w;
     surf[1] = 2.0f / (float)s->h;
-    surf[2] = 1.0f / (float)zmax_of(r);
+    surf[2] = 1.0f / (float)r[0x208/4];
     surf[3] = 0.5f - 0.5f * (float)s->w / (float)s->pw;   /* see nv2a_snap */
     aa[0] = b->aa_sx > 0 ? b->aa_sx : 1.0f;
     aa[1] = b->aa_sy > 0 ? b->aa_sy : 1.0f;
