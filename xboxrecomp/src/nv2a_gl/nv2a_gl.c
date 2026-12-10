@@ -282,12 +282,21 @@ static GlSurf *surf_get(uint32_t va, uint32_t w, uint32_t h,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glGenRenderbuffers(1, &s->ds);
     glBindRenderbuffer(GL_RENDERBUFFER, s->ds);
+#if defined(__vita__)
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, (GLsizei)s->pw, (GLsizei)s->ph);
+#else
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)s->pw, (GLsizei)s->ph);
+#endif
     glGenFramebuffers(1, &s->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
+#if defined(__vita__)
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                              GL_RENDERBUFFER, s->ds);
+#else
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
                               GL_RENDERBUFFER, s->ds);
+#endif
     s->ds_on = s->ds;
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         fprintf(stderr, "  [GL] surface 0x%08X %ux%u incomplete\n", va, s->pw, s->ph);
@@ -338,7 +347,11 @@ static GLuint depth_get(uint32_t va, uint32_t pw, uint32_t ph, int *fresh)
     d->va = va; d->pw = pw; d->ph = ph; d->used = s_frame;
     glGenRenderbuffers(1, &d->rb);
     glBindRenderbuffer(GL_RENDERBUFFER, d->rb);
+#if defined(__vita__)
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, (GLsizei)pw, (GLsizei)ph);
+#else
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)pw, (GLsizei)ph);
+#endif
     if (s_trace)
         fprintf(stderr, "  [GL] depth 0x%08X %ux%u\n", va, pw, ph);
     return d->rb;
@@ -365,8 +378,13 @@ static GlSurf *surf_bind(const Nv2aSurface *sf, uint32_t zeta_va)
     }
     ds = zeta_va && s_shared_z ? depth_get(zeta_va, s->pw, s->ph, &fresh) : s->ds;
     if (s->ds_on != ds) {
+#if defined(__vita__)
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                  GL_RENDERBUFFER, ds);
+#else
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
                                   GL_RENDERBUFFER, ds);
+#endif
         s->ds_on = ds;
     }
     if (fresh) {                        /* new storage is undefined */
@@ -1440,6 +1458,10 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
                                             " glerr=0x%X\n  prog: %s\n  vsh: %s\n  fsh: %s\n",
                                     (unsigned long long)vkey, amask, nlocs, rows,
                                     c_base, (unsigned)err, log, vlog, flog);
+                            if (rows > 1) {
+                                fprintf(stderr, "--- FULL FSH %016llX ---\n%s\n--- END FSH ---\n",
+                                        (unsigned long long)vkey, fsrc);
+                            }
                             fflush(stderr);
                             /* One-time bisection: is it the vertex or the
                              * fragment half that the Cg patcher rejects? */
@@ -1454,13 +1476,10 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
                                         "precision highp float;\n"
                                         "attribute vec4 a_v0;\n"
                                         "varying vec4 vD0; varying vec4 vD1;\n"
-                                        "varying vec4 vT0; varying vec4 vT1;\n"
-                                        "varying vec4 vT2; varying vec4 vT3;\n"
-                                        "varying float vFog;\n"
+                                        "varying vec4 vT0; varying vec4 vT2;\n"
                                         "void main() {\n"
                                         "    gl_Position = a_v0;\n"
-                                        "    vD0 = a_v0; vD1 = a_v0; vT0 = a_v0;\n"
-                                        "    vT1 = a_v0; vT2 = a_v0; vT3 = a_v0; vFog = a_v0.x;\n"
+                                        "    vD0 = a_v0; vD1 = a_v0; vT0 = a_v0; vT2 = a_v0;\n"
                                         "}\n";
                                     const char *mf_src[1] = { minfs };
                                     const char *mv_src[1] = { minvs };

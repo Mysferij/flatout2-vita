@@ -491,7 +491,7 @@ static const char s_vita_vsh_prelude[] =
     "}\n"
     "vec4 nv2a_clip(vec3 sw, float w) {\n"
     "    float z = sw.z * u_surf.z * 2.0 - w;\n"
-    "    return vec4(sw.x * u_surf.x - w, sw.y * u_surf.y - w, clamp(z, -abs(w), abs(w)), w);\n"
+    "    return vec4(sw.x * u_surf.x - w, w - sw.y * u_surf.y, clamp(z, -abs(w), abs(w)), w);\n"
     "}\n";
 /* ILU helpers are included only when the program body calls them: VitaGL's
  * parser chokes on exp2/log2 in shaders that never use them. */

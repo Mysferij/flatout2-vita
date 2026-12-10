@@ -312,7 +312,7 @@ static void tex_fetch(Out *o, int t, uint32_t mode, const Nv2aPshKey *k)
          * compare inside the GLSL trips VitaGL's Cg parser. */
         if (mode == 1)
             emit(o, "    vec2 tc%d = (abs(vT%d.w) > 1e-8) ? vT%d.xy / vT%d.w : vT%d.xy;\n",
-                 t, t, t, t);
+                 t, t, t, t, t);
         else
             emit(o, "    vec2 tc%d = vT%d.xy;\n", t, t);
         emit(o, "    vec4 T%d = " NV2A_TEX "(t%d, tc%d * u_tscale[%d]);\n", t, t, t, t);
@@ -529,7 +529,7 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
         "    vec4 ZERO = vec4(0.0);\n"
         "    vec4 V0 = vD0, V1 = vD1;\n"
         "    vec4 R0 = vec4(0.0, 0.0, 0.0, T0.a), R1 = vec4(0.0);\n"
-        "    vec4 FOG = vec4(u_fogcolor.rgb, nv2a_fog(vFog));\n");
+        "    vec4 FOG = vec4(u_fogcolor.rgb, nv2a_fog(0.0));\n");
     for (i = 0; i < count; i++)
         stage(&o, (int)i, k);
 
@@ -558,8 +558,6 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
      * silently fails (ok=0, no log) when Cg's dead-code pass pruned different
      * varyings on the two sides. Touch every varying here (times 1e-20, so the
      * image is unchanged) to keep the same seven live in both shaders. */
-    if (!nv2a_shader_vk)
-        emit(&o, "    fragColor += (vT1 + vT2 + vT3 + vec4(vFog)) * 1e-20;\n");
 #endif
     emit(&o,
         "    fragColor = clamp(fragColor, 0.0, 1.0);\n"
