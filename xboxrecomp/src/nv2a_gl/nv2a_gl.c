@@ -201,6 +201,15 @@ static int     s_drew_any;              /* the title has drawn something */
  * 3D can be told apart from the video overlay covering it. */
 static uint32_t s_dbg_draws, s_dbg_va, s_dbg_w, s_dbg_h;
 
+/* Garage/3D diagnosis: how many batches of each transform kind reached the GL
+ * back end, whether the generic fallback shader was used for the vertex-program
+ * ones, and whether any vertex-program (xform 2) batch has been seen yet (the
+ * trigger for the one-shot FBO BMP dump). xf2 is what the 3D car/world is. */
+static uint32_t s_dbg_xf[3];
+static uint32_t s_dbg_vp_real, s_dbg_vp_fb;
+static int      s_dbg_saw_vp;
+static int      s_dbg_car_logged;
+
 static int s_watch_hit;
 
 #if defined(__vita__)
@@ -970,6 +979,15 @@ typedef struct {
     GLint      u_c, u_surf, u_aa, u_m, u_vpoff, u_xform;
     GLint      u_t[4], u_tscale, u_c0, u_c1, u_fc0, u_fc1, u_fogcolor, u_afunc, u_aref, u_fogp;
     uint32_t   used;
+    int        is_fallback;     /* Vita: generic shader, not the title's program */
+    /* Vita real ES vertex-program: which NV2A attribute slots survived the
+     * link (es_amask) and the GL location each was assigned (es_loc, queried
+     * with glGetAttribLocation; 0xFF = the compiler dropped it), plus how many
+     * c[] rows the shader declared (so the upload matches the array size). */
+    uint32_t   es_amask;
+    uint8_t    es_loc[16];
+    int        u_c_rows;
+    int        u_c_base;        /* low c[] row the declared array was rebased by */
     int        vpc_valid;       /* vpc holds what this program's "c" was given */
     uint32_t   vpc_gen;         /* ... as of the executor's constant version */
     int        vpc_rows;        /* c[i]'s location is u_c + i: rows can go alone */
@@ -1031,6 +1049,57 @@ static GLuint compile(GLenum type, const char *const *src, int n)
     }
     return sh;
 }
+
+#if defined(__vita__)
+/* Flushed trace so a driver crash leaves the last step in the log. Limited to
+ * the first handful of programs to keep a running game's log small. */
+static void vp_dbg(const char *what, uint64_t key)
+{
+    static int n;
+    if (n >= 80)
+        return;
+    n++;
+    fprintf(stderr, "[ESVP] %016llX %s\n", (unsigned long long)key, what);
+    fflush(stderr);
+}
+
+/* The vertex main() for a real program, with a tail that references every
+ * declared attribute. VitaGL's Cg compiler runs dead-code elimination: an
+ * attribute whose only consumer is a varying the fragment shader does not
+ * read (vT0 when the pixel stage has no texture, etc.) is dropped from the
+ * compiled program, and binding that attribute name then fails the link
+ * ("link FAILED: v1"). A runtime comparison the compiler cannot fold keeps
+ * each attribute live without changing gl_Position (the branch adds 1e-30 to
+ * one already-written component, and is taken only for an impossible value;
+ * NaN inputs compare false, so a bad attribute cannot poison the position). */
+static const char *vita_vsh_main(uint32_t amask)
+{
+    static char buf[4096];
+    const char *base = nv2a_gl_vsh_main_program();
+    const char *br = strrchr(base, '}');
+    size_t pre = br ? (size_t)(br - base) : strlen(base);
+    size_t o;
+    int k, first = 1;
+
+    if (pre + 400 > sizeof buf) { pre = 0; }
+    memcpy(buf, base, pre);
+    o = pre;
+    if (amask) {
+        o += (size_t)snprintf(buf + o, sizeof buf - o, "    if (");
+        for (k = 0; k < 16; k++) {
+            if (!(amask & (1u << k)))
+                continue;
+            o += (size_t)snprintf(buf + o, sizeof buf - o,
+                                  first ? "v%d.x" : " + v%d.x", k);
+            first = 0;
+        }
+        o += (size_t)snprintf(buf + o, sizeof buf - o,
+                              " == 1.2345e30) gl_Position.x += 1e-30;\n");
+    }
+    snprintf(buf + o, sizeof buf - o, "%s", base + pre);
+    return buf;
+}
+#endif
 
 static uint64_t prog_hash(const Nv2aRawBatch *b)
 {
@@ -1282,64 +1351,205 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
         static char rbody[256 * 1024], rmain[8192];
         const char *parts[2];
         int np = 0, nlocs = 0;
-        uint32_t amask = 0;
+        uint32_t amask = 0, rows = 1, c_base = 0;
         uint8_t loc[16];
-        if (0 && nv2a_gl_psh(pk, fsrc, sizeof fsrc) >= 0) {
-            if (vkey) {
-                if (nv2a_gl_vsh_program(b->vp_program, b->vp_slots, b->vp_start, vbody, sizeof vbody) >= 0) {
-                    parts[np++] = vbody;
-                    parts[np++] = nv2a_gl_vsh_main_program();
-                }
-            } else {
-                parts[np++] = nv2a_gl_vsh_fixed();
+        /* Only a real NV2A vertex program (xform 2: the 3D car / race world)
+         * is translated and compiled for GLSL ES. Pre-transformed and
+         * fixed-function batches (xform 0/1: menus, UI, video backgrounds)
+         * keep the proven fallback shader, so 2D can never regress here. */
+        if (b->xform == 2 && nv2a_gl_psh(pk, fsrc, sizeof fsrc) >= 0) {
+            /* Find the c[] span first: rebase the literals by its low row so
+             * the declared array fits the SGX543's 128 vertex-uniform vectors
+             * (a program reading c[58..124] becomes c[67], not c[125]). */
+            rows = nv2a_gl_vsh_const_rows(b->vp_program, b->vp_slots,
+                                          b->vp_start, &c_base);
+            nv2a_gl_vsh_es_set_c_base(c_base);
+            if (nv2a_gl_vsh_program(b->vp_program, b->vp_slots, b->vp_start,
+                                    vbody, sizeof vbody) >= 0) {
+                parts[0] = vbody;
+                np = 1;
+                /* Which NV2A attribute registers the body reads; the main's
+                 * keep-alive tail names the same registers. */
+                amask = nv2a_gl_vsh_es_used_attribs(parts, 1);
+                parts[1] = vita_vsh_main(amask);
+                np = 2;
             }
+            nv2a_gl_vsh_es_set_c_base(0);
         }
         if (np > 0) {
-            amask = nv2a_gl_vsh_es_used_attribs(parts, np);
             nlocs = nv2a_gl_vsh_es_locs(amask, loc);
             if (nlocs >= 0 &&
                 nv2a_gl_vsh_es_rename(parts[0], rbody, sizeof rbody, loc, amask) >= 0 &&
                 (np == 1 || nv2a_gl_vsh_es_rename(parts[1], rmain, sizeof rmain, loc, amask) >= 0)) {
-                const char *pre = nv2a_gl_vsh_es_prelude(parts, np, fsrc, 16);
+                const char *pre = nv2a_gl_vsh_es_prelude(parts, np, fsrc, rows);
                 if (pre) {
-                    vs[nvs++] = nv2a_gl_vsh_es_attribs(amask);
+                    /* Precision statement first (VitaGL/Cg wants it before
+                     * attribute/uniform declarations), then the attributes,
+                     * then the translated body and main. */
                     vs[nvs++] = pre;
+                    vs[nvs++] = nv2a_gl_vsh_es_attribs(amask, loc);
                     vs[nvs++] = rbody;
                     if (np == 2) vs[nvs++] = rmain;
+                    fprintf(stderr, "[ESVP] %016llX compiling vsh (np=%d rows=%u amask=%04X nloc=%d)\n",
+                            (unsigned long long)vkey, np, rows, amask, nlocs);
+                    fflush(stderr);
                     v = compile(GL_VERTEX_SHADER, vs, nvs);
+                    vp_dbg("vsh compiled", vkey);
                     {
                         const char *fs[1] = { fsrc };
                         fr = compile(GL_FRAGMENT_SHADER, fs, 1);
                     }
+                    vp_dbg("fsh compiled", vkey);
                     if (v && fr) {
                         int k;
                         p->prog = glCreateProgram();
                         glAttachShader(p->prog, v);
                         glAttachShader(p->prog, fr);
-                        for (k = 0; k < 8; k++)
-                            if (amask & (1u << k)) {
-                                char an[8];
-                                snprintf(an, sizeof an, "v%u", (unsigned)loc[k]);
-                                glBindAttribLocation(p->prog, k, an);
-                            }
+                        /* Do NOT glBindAttribLocation here: VitaGL's Cg linker
+                         * rejects a bound name whose only consumers were
+                         * dead-code-eliminated ("link FAILED: v1"). Let the
+                         * driver place the attributes it keeps, then ask where
+                         * each landed; one it dropped answers -1 and is simply
+                         * not fed (nothing reads it, so no pixel changes). */
+                        vp_dbg("linking", vkey);
                         glLinkProgram(p->prog);
+                        vp_dbg("linked", vkey);
                         glGetProgramiv(p->prog, GL_LINK_STATUS, &ok);
+                        {
+                            char b[48];
+                            snprintf(b, sizeof b, "link status ok=%d", (int)ok);
+                            vp_dbg(b, vkey);
+                        }
                         if (!ok) {
+                            /* Keep this handler tiny: the old full-shader dump
+                             * (chunked fprintf over a static buffer) is what
+                             * faulted here. Only the short driver info log. */
+                            char log[256], vlog[160], flog[160];
+                            GLenum err;
+                            log[0] = vlog[0] = flog[0] = 0;
+                            glGetProgramInfoLog(p->prog, sizeof log - 1, NULL, log);
+                            log[sizeof log - 1] = 0;
+                            err = glGetError();
+                            /* VitaGL often parks the patcher's reason in a
+                             * shader log rather than the program log. */
+                            if (v) glGetShaderInfoLog(v, sizeof vlog - 1, NULL, vlog);
+                            if (fr) glGetShaderInfoLog(fr, sizeof flog - 1, NULL, flog);
+                            vlog[sizeof vlog - 1] = flog[sizeof flog - 1] = 0;
+                            fprintf(stderr, "[ESVP] %016llX link FAILED"
+                                            " amask=%04X nloc=%d rows=%u base=%u"
+                                            " glerr=0x%X\n  prog: %s\n  vsh: %s\n  fsh: %s\n",
+                                    (unsigned long long)vkey, amask, nlocs, rows,
+                                    c_base, (unsigned)err, log, vlog, flog);
+                            fflush(stderr);
+                            /* One-time bisection: is it the vertex or the
+                             * fragment half that the Cg patcher rejects? */
+                            {
+                                static int bisected;
+                                if (!bisected) {
+                                    static const char minfs[] =
+                                        "precision highp float;\n"
+                                        "varying vec4 vD0;\n"
+                                        "void main() { gl_FragColor = vD0; }\n";
+                                    static const char minvs[] =
+                                        "precision highp float;\n"
+                                        "attribute vec4 a_v0;\n"
+                                        "varying vec4 vD0; varying vec4 vD1;\n"
+                                        "varying vec4 vT0; varying vec4 vT1;\n"
+                                        "varying vec4 vT2; varying vec4 vT3;\n"
+                                        "varying float vFog;\n"
+                                        "void main() {\n"
+                                        "    gl_Position = a_v0;\n"
+                                        "    vD0 = a_v0; vD1 = a_v0; vT0 = a_v0;\n"
+                                        "    vT1 = a_v0; vT2 = a_v0; vT3 = a_v0; vFog = a_v0.x;\n"
+                                        "}\n";
+                                    const char *mf_src[1] = { minfs };
+                                    const char *mv_src[1] = { minvs };
+                                    GLuint mf = 0, mv = 0;
+                                    int real_vs_min_fs = -1, min_vs_real_fs = -1;
+                                    bisected = 1;
+                                    mf = compile(GL_FRAGMENT_SHADER, mf_src, 1);
+                                    if (mf && v) {
+                                        GLuint pa = glCreateProgram();
+                                        GLint o2 = 0;
+                                        glAttachShader(pa, v);
+                                        glAttachShader(pa, mf);
+                                        glLinkProgram(pa);
+                                        glGetProgramiv(pa, GL_LINK_STATUS, &o2);
+                                        real_vs_min_fs = o2 ? 1 : 0;
+                                        glDeleteProgram(pa);
+                                    }
+                                    mv = compile(GL_VERTEX_SHADER, mv_src, 1);
+                                    if (mv && fr) {
+                                        GLuint pb = glCreateProgram();
+                                        GLint o2 = 0;
+                                        glAttachShader(pb, mv);
+                                        glAttachShader(pb, fr);
+                                        glLinkProgram(pb);
+                                        glGetProgramiv(pb, GL_LINK_STATUS, &o2);
+                                        min_vs_real_fs = o2 ? 1 : 0;
+                                        glDeleteProgram(pb);
+                                    }
+                                    fprintf(stderr,
+                                        "[ESVP] bisect: real_vs+min_fs=%d min_vs+real_fs=%d\n",
+                                        real_vs_min_fs, min_vs_real_fs);
+                                    fflush(stderr);
+                                    if (mf) glDeleteShader(mf);
+                                    if (mv) glDeleteShader(mv);
+                                }
+                            }
                             glDeleteProgram(p->prog);
                             p->prog = 0;
+                        } else {
+                            uint32_t live = 0;
+                            /* The keep-alive tail made every attribute live, so
+                             * these should all resolve; -1 only if the driver
+                             * still dropped it (then it is harmless to skip).
+                             * Guard the call: a program that is somehow not
+                             * usable would otherwise fault inside VitaGL. */
+                            vp_dbg("querying attribs", vkey);
+                            for (k = 0; p->prog && k < 16; k++) {
+                                char an[8];
+                                GLint al;
+                                if (!(amask & (1u << k)))
+                                    continue;
+                                snprintf(an, sizeof an, "a_v%u", (unsigned)loc[k]);
+                                vp_dbg(an, vkey);
+                                al = glGetAttribLocation(p->prog, an);
+                                p->es_loc[k] = (al >= 0 && al < 16)
+                                             ? (uint8_t)al : 0xFF;
+                                if (p->es_loc[k] != 0xFF)
+                                    live |= (1u << k);
+                            }
+                            vp_dbg("attribs done", vkey);
+                            p->es_amask = live;
+                            p->u_c_rows = (int)rows;
+                            p->u_c_base = (int)c_base;
+                            fprintf(stderr, "[ESVP] %016llX OK amask=%04X live=%04X"
+                                            " np=%d rows=%u\n",
+                                    (unsigned long long)vkey, amask, live, nlocs, rows);
+                            fflush(stderr);
                         }
+                    } else if (!v || !fr) {
+                        fprintf(stderr, "[ESVP] %016llX compile FAILED%s%s\n",
+                                (unsigned long long)vkey, v ? "" : " (vertex)",
+                                fr ? "" : " (fragment)");
+                        fflush(stderr);
                     }
                     if (v) glDeleteShader(v);
                     if (fr) glDeleteShader(fr);
                 }
+            } else if (np > 0) {
+                fprintf(stderr, "[ESVP] %016llX fallback (nlocs=%d rename)\n",
+                        (unsigned long long)vkey, nlocs);
             }
         }
-        p->prog = vita_fallback_program();
-        if (0) {
-            p->prog = 0;
-            if (!p->prog) return NULL;
-
+        if (!p->prog) {
+            p->prog = vita_fallback_program();
+            p->is_fallback = 1;
+            p->es_amask = 0;
         }
+        if (!p->prog)
+            return NULL;
     }
 #else
     vs[nvs++] = nv2a_gl_vsh_prelude();
@@ -1387,6 +1597,33 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
     p->next = s_prog_head[bucket];
     s_prog_head[bucket] = (int)(p - s_prog) + 1;
     last = p;
+#if defined(__vita__)
+    /* VitaGL registers uniform ARRAYS under their base name only: passing a
+     * string with `[...]` (e.g. "c[191]") faults inside its lookup. So never
+     * query a bracketed name here; GL guarantees c[i] sits at (c location + i),
+     * which is all vpc_rows needs. */
+    vp_dbg("querying uniforms", vkey);
+    p->u_c = glGetUniformLocation(p->prog, "c");
+    p->vpc_rows = p->u_c >= 0 && p->u_c_rows >= 192;
+    p->u_surf = glGetUniformLocation(p->prog, "u_surf");
+    p->u_aa = glGetUniformLocation(p->prog, "u_aa");
+    p->u_m = glGetUniformLocation(p->prog, "u_m");
+    p->u_vpoff = glGetUniformLocation(p->prog, "u_vpoff");
+    p->u_xform = glGetUniformLocation(p->prog, "u_xform");
+    p->u_tscale = glGetUniformLocation(p->prog, "u_tscale");
+    if (p->u_tscale < 0) p->u_tscale = glGetUniformLocation(p->prog, "u_tscale0");
+    p->u_c0 = glGetUniformLocation(p->prog, "u_c0");
+    p->u_c1 = glGetUniformLocation(p->prog, "u_c1");
+    p->u_fogcolor = glGetUniformLocation(p->prog, "u_fogcolor");
+    p->u_fogp = glGetUniformLocation(p->prog, "u_fogp");
+    p->u_fc0 = glGetUniformLocation(p->prog, "u_fc0");
+    p->u_fc1 = glGetUniformLocation(p->prog, "u_fc1");
+    p->u_afunc = glGetUniformLocation(p->prog, "u_alpha_func");
+    p->u_aref = glGetUniformLocation(p->prog, "u_alpha_ref");
+    vp_dbg("uniforms ready", vkey);
+    glUseProgram(p->prog);
+    s_cur_prog = p->prog;
+#else
     p->u_c = glGetUniformLocation(p->prog, "c");
     p->vpc_rows = p->u_c >= 0 && glGetUniformLocation(p->prog, "c[191]") == p->u_c + 191;
     p->u_surf = glGetUniformLocation(p->prog, "u_surf");
@@ -1395,9 +1632,6 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
     p->u_vpoff = glGetUniformLocation(p->prog, "u_vpoff");
     p->u_xform = glGetUniformLocation(p->prog, "u_xform");
     p->u_tscale = glGetUniformLocation(p->prog, "u_tscale");
-#if defined(__vita__)
-    if (p->u_tscale < 0) p->u_tscale = glGetUniformLocation(p->prog, "u_tscale0");
-#endif
     p->u_c0 = glGetUniformLocation(p->prog, "u_c0");
     p->u_c1 = glGetUniformLocation(p->prog, "u_c1");
     p->u_fogcolor = glGetUniformLocation(p->prog, "u_fogcolor");
@@ -1408,6 +1642,7 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
     p->u_aref = glGetUniformLocation(p->prog, "u_alpha_ref");
     glUseProgram(p->prog);
     s_cur_prog = p->prog;
+#endif
     for (i = 0; i < 4; i++) {
         char n[4] = { 't', (char)('0' + i), 0, 0 };
         p->u_t[i] = glGetUniformLocation(p->prog, n);
@@ -1884,9 +2119,133 @@ static uint32_t vertex_runs(const Nv2aRawBatch *b, VRun *run, int *of_run)
     return nrun;
 }
 
-static int upload_vertices(const Nv2aRawBatch *b)
+#if defined(__vita__)
+/* One attribute as float4, from the title's stored format (mirrors fetch_attr
+ * in nv2a_pb_exec.c: 0 D3DCOLOR, 1 S1, 2 float, 4 ubyte, 5 S32K). Missing
+ * components take D3D's default (0,0,0,1). */
+static void vp_decode_attr(const uint8_t *p, uint32_t type, uint32_t size,
+                           float out[4])
+{
+    uint32_t i;
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    switch (type) {
+    case 0:                                  /* D3DCOLOR, bytes B,G,R,A */
+        out[0] = (float)p[2] / 255.0f;
+        out[1] = (float)p[1] / 255.0f;
+        out[2] = (float)p[0] / 255.0f;
+        out[3] = (float)p[3] / 255.0f;
+        break;
+    case 2:
+        for (i = 0; i < size && i < 4; i++) out[i] = ((const float *)p)[i];
+        break;
+    case 4:
+        for (i = 0; i < size && i < 4; i++) out[i] = (float)p[i] / 255.0f;
+        break;
+    case 1:
+        for (i = 0; i < size && i < 4; i++) {
+            float f = (float)((const int16_t *)p)[i] / 32767.0f;
+            out[i] = f < -1.0f ? -1.0f : f;
+        }
+        break;
+    case 5:
+    default:
+        for (i = 0; i < size && i < 4; i++)
+            out[i] = (float)((const int16_t *)p)[i];
+        break;
+    }
+}
+
+/* Real vertex-program upload: every attribute the program actually keeps,
+ * decoded to a float4 client array at the GL-assigned location the linker
+ * gave it (gp->es_loc, queried with glGetAttribLocation). Absent attributes
+ * read b->attr_const, as the hardware does. */
+#define VP_LOC_MAX 16
+static int vita_upload_vp(const Nv2aRawBatch *b, const GlProg *gp)
+{
+    static float *buf[VP_LOC_MAX];
+    static size_t cap;
+    uint32_t nv = b->vertex_count, v, a;
+    int k, used[VP_LOC_MAX];
+    {
+        static int shown;
+        if (shown < 8) {
+            shown++;
+            fprintf(stderr, "[ESVP] vupload nv=%u amask=%04X loc0=%u loc1=%u\n",
+                    nv, gp->es_amask, (unsigned)gp->es_loc[0],
+                    (unsigned)gp->es_loc[9]);
+            fflush(stderr);
+        }
+    }
+
+    if (!nv) return 0;
+    if (nv > cap) {
+        cap = nv + 2048;
+        for (k = 0; k < VP_LOC_MAX; k++) {
+            free(buf[k]);
+            buf[k] = (float *)malloc(cap * 4 * sizeof(float));
+        }
+    }
+    for (k = 0; k < VP_LOC_MAX; k++) {
+        if (!buf[k]) return 0;
+        used[k] = 0;
+    }
+
+    for (a = 0; a < NV2A_RAW_ATTRS; a++) {
+        uint32_t loc;
+        if (!(gp->es_amask & (1u << a))) continue;
+        loc = gp->es_loc[a];
+        if (loc >= VP_LOC_MAX || used[loc]) continue;
+        used[loc] = 1;
+        if ((b->attr_present & (1u << a)) &&
+            (b->attr_direct & (1u << a)) && b->direct[a].ptr) {
+            const uint8_t *base = b->direct[a].ptr;
+            uint32_t stride = b->direct[a].stride;
+            uint32_t type = b->direct[a].type, size = b->direct[a].size;
+            for (v = 0; v < nv; v++)
+                vp_decode_attr(base + (size_t)v * stride, type, size,
+                               buf[loc] + (size_t)v * 4);
+        } else if ((b->attr_present & (1u << a)) && b->attrs) {
+            for (v = 0; v < nv; v++)
+                memcpy(buf[loc] + (size_t)v * 4,
+                       b->attrs + ((size_t)v * NV2A_RAW_ATTRS + a) * 4, 16);
+        } else {
+            /* Absent, or present but not fed as an array: the constant, as the
+             * hardware reads it. (b->attrs may be NULL on a direct-only batch;
+             * the legacy path guards it too.) */
+            for (v = 0; v < nv; v++)
+                memcpy(buf[loc] + (size_t)v * 4, b->attr_const[a], 16);
+        }
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    {
+        static int shown;
+        if (shown < 8) {
+            shown++;
+            fprintf(stderr, "[ESVP] vupload arrays (loc0=%d loc1=%d)\n",
+                    used[0], used[1]);
+            fflush(stderr);
+        }
+    }
+    for (k = 0; k < VP_LOC_MAX; k++) {
+        attr_enable((uint32_t)k, used[k]);
+        if (used[k])
+            glVertexAttribPointer((GLuint)k, 4, GL_FLOAT, GL_FALSE, 16,
+                                  (const void *)buf[k]);
+    }
+    return 1;
+}
+#undef VP_LOC_MAX
+#endif /* __vita__ */
+
+static int upload_vertices(const Nv2aRawBatch *b, const GlProg *gp)
 {
 #if defined(__vita__)
+    /* A real ES vertex program, even one whose attributes were all dropped by
+     * the linker (es_amask == 0): feed it the queried locations (none). */
+    if (gp && !gp->is_fallback && gp->u_c_rows > 0)
+        return vita_upload_vp(b, gp);
     static GLuint vbo[3];
     static float *buf[3];
     static size_t cap;
@@ -1968,7 +2327,7 @@ static int upload_vertices(const Nv2aRawBatch *b)
     }
     return 1;
 #else
-
+    (void)gp;
     VRun run[NV2A_RAW_ATTRS];
     int of_run[NV2A_RAW_ATTRS];
     uint32_t slot[NV2A_RAW_ATTRS], np = 0, nrun = 0, a, i, v;
@@ -2100,6 +2459,12 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     s_dbg_va = b->surface.color_va;
     s_dbg_w = s->w;
     s_dbg_h = s->h;
+#if defined(__vita__)
+    if (b->xform < 3)
+        s_dbg_xf[b->xform]++;
+    if (b->xform == 2)
+        s_dbg_saw_vp = 1;
+#endif
     psh_key(r, &pk);
     if (s_trace) {
         /* Texture modes not yet done in gl_psh.c: bump, dot product, cube. */
@@ -2135,6 +2500,45 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     }
     if (!p)
         return;
+#if defined(__vita__)
+    if (p->is_fallback) {
+        if (b->xform == 2) s_dbg_vp_fb++;
+    } else {
+        if (b->xform == 2) s_dbg_vp_real++;
+    }
+    if (b->xform == 2 && !s_dbg_car_logged) {
+        /* One representative 3D (vertex-program) batch: tells whether the car
+         * reaches GL at all, whether its program was compiled or the generic
+         * fallback stood in, and what the model-space input and the transform
+         * constants look like. If xf2 stays 0, no 3D batch arrives; if it is
+         * >0 with fb>0, the ES vertex program failed to build. */
+        uint32_t a0m = b->attr_present & 1u;
+        s_dbg_car_logged = 1;
+        fprintf(stderr, "[CARDRAW] surf %08X %ux%u prim %u idx %u verts %u xform %u"
+                        " attrs %04X direct %04X vp %u..%u shader %s\n",
+                s->va, s->w, s->h, b->prim, b->index_count, b->vertex_count, b->xform,
+                b->attr_present, b->attr_direct, b->vp_start, b->vp_slots,
+                p->is_fallback ? "FALLBACK" : "real-vp");
+        if (b->vp_consts) {
+            const float (*c)[4] = b->vp_consts;
+            fprintf(stderr, "[CARDRAW] c0 %g %g %g %g  c1 %g %g %g %g"
+                            "  c2 %g %g %g %g  c3 %g %g %g %g\n",
+                    c[0][0], c[0][1], c[0][2], c[0][3], c[1][0], c[1][1], c[1][2], c[1][3],
+                    c[2][0], c[2][1], c[2][2], c[2][3], c[3][0], c[3][1], c[3][2], c[3][3]);
+        }
+        for (a = 0; a < 3 && a < b->vertex_count; a++) {
+            float p4[4] = { 0, 0, 0, 1 };
+            if (a0m && (b->attr_direct & 1u) && b->direct[0].ptr) {
+                const uint8_t *src = b->direct[0].ptr + (size_t)a * b->direct[0].stride;
+                uint32_t sz = b->direct[0].size < 4 ? b->direct[0].size : 4;
+                if (b->direct[0].type == 2) memcpy(p4, src, sz * 4);
+            } else if (b->attrs) {
+                memcpy(p4, b->attrs + (size_t)a * NV2A_RAW_ATTRS * 4, 16);
+            }
+            fprintf(stderr, "[CARDRAW] v%u pos %g %g %g %g\n", a, p4[0], p4[1], p4[2], p4[3]);
+        }
+    }
+#endif
     s_hz_draws++;
     if (p->prog != s_cur_prog) {
         glUseProgram(p->prog);
@@ -2169,11 +2573,16 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     /* 192 constants are 3 KB, and most draws in a row share them: upload
      * only when they changed since this program last got them. */
     if (p->u_c >= 0 && !(p->vpc_valid && p->vpc_gen == b->vp_const_gen)) {
+        /* The ES shader declares c[rows] starting at the program's lowest used
+         * row (u_c_base): upload that span, not the whole 192. */
+        int rows = p->u_c_rows > 0 ? p->u_c_rows : 192;
+        int base = p->u_c_base;
+        if (base < 0 || base + rows > 192) base = 0;
         /* Same executor version: same contents, no compare needed. */
         if (!p->vpc_valid || !p->vpc_rows) {
-            memcpy(p->vpc, b->vp_consts, sizeof p->vpc);
+            memcpy(p->vpc, &b->vp_consts[base][0], (size_t)rows * 16);
             #if defined(__vita__)
-            glUniform4fv(p->u_c, 4, &b->vp_consts[0][0]);
+            glUniform4fv(p->u_c, rows, &b->vp_consts[base][0]);
 #else
             glUniform4fv(p->u_c, 192, &b->vp_consts[0][0]);
 #endif
@@ -2182,12 +2591,12 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
              * matrix or two of the 192, and sending all 3 KB each time was
              * copied again by Mesa and by nouveau's constbuf upload. */
             int r = 0;
-            while (r < 192) {
+            while (r < rows) {
                 int e;
-                if (!memcmp(p->vpc[r], b->vp_consts[r], 16)) { r++; continue; }
-                for (e = r + 1; e < 192 && memcmp(p->vpc[e], b->vp_consts[e], 16); e++) { }
-                memcpy(p->vpc[r], b->vp_consts[r], (size_t)(e - r) * 16);
-                glUniform4fv(p->u_c + r, e - r, &b->vp_consts[r][0]);
+                if (!memcmp(p->vpc[r], b->vp_consts[base + r], 16)) { r++; continue; }
+                for (e = r + 1; e < rows && memcmp(p->vpc[e], b->vp_consts[base + e], 16); e++) { }
+                memcpy(p->vpc[r], b->vp_consts[base + r], (size_t)(e - r) * 16);
+                glUniform4fv(p->u_c + r, e - r, &b->vp_consts[base + r][0]);
                 r = e;
             }
         }
@@ -2222,8 +2631,11 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
             if (p->u_vpoff >= 0) glUniform4fv(p->u_vpoff, 1, u.vpoff);
             if (p->u_xform >= 0) glUniform1i(p->u_xform, u.xform);
             #if defined(__vita__)
-            if (p->u_tscale >= 0) glUniform2fv(p->u_tscale, 1, &u.tscale[0][0]);
-
+            /* The real fragment shader declares u_tscale[4]; the fallback uses
+             * the single u_tscale0 below, so 4 only for a real program. */
+            if (p->u_tscale >= 0)
+                glUniform2fv(p->u_tscale, p->u_c_rows > 0 ? 4 : 1,
+                             &u.tscale[0][0]);
 #else
             if (p->u_tscale >= 0) glUniform2fv(p->u_tscale, 4, &u.tscale[0][0]);
 #endif
@@ -2369,9 +2781,12 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
 #endif
 
     glBindVertexArray(s_vao);
-    if (!upload_vertices(b))
+    if (!upload_vertices(b, p))
         return;
-    {
+    /* A real vertex program already feeds absent attributes from attr_const
+     * as per-vertex client arrays (vita_upload_vp); only the fallback shader
+     * needs the generic attribute values set here. */
+    if (!(!p->is_fallback && p->u_c_rows > 0)) {
         /* The absent attributes read the title's SET_VERTEX_DATA* values
          * (Nv2aRawBatch.attr_const); set them only when those or the set of
          * attributes changed. A fixed (0,0,0,1) gave NFSU2's lens drops a
@@ -3514,11 +3929,15 @@ static void gl_flip(void)
             }
             dbg_ns = now; dbg_lines++;
             fprintf(stderr, "[GL3D] draws=%u last=0x%08X %ux%u present=0x%08X"
-                            " %ux%u keyed=%d ovl=%d fmt=%08X corner=%08X center=%08X\n",
+                            " %ux%u keyed=%d ovl=%d fmt=%08X corner=%08X center=%08X"
+                            " xf0=%u xf1=%u xf2=%u vpreal=%u vpfb=%u\n",
                     s_dbg_draws, s_dbg_va, s_dbg_w, s_dbg_h,
                     s ? s->va : 0u, s ? s->w : 0u, s ? s->h : 0u,
-                    keyed, (int)s_ovl_active, s_ovl_fmt & 0xFFFFFFFFu, c, m);
+                    keyed, (int)s_ovl_active, s_ovl_fmt & 0xFFFFFFFFu, c, m,
+                    s_dbg_xf[0], s_dbg_xf[1], s_dbg_xf[2], s_dbg_vp_real, s_dbg_vp_fb);
             s_dbg_draws = 0;
+            s_dbg_xf[0] = s_dbg_xf[1] = s_dbg_xf[2] = 0;
+            s_dbg_vp_real = s_dbg_vp_fb = 0;
         }
     }
     if (s && s->tex) {

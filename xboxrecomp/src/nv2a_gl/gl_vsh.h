@@ -26,8 +26,9 @@ const char *nv2a_gl_vsh_fixed(void);
 #if defined(__vita__)
 /* GLSL ES (Vita): the attribute slots vN the vertex parts read (bit N). */
 uint32_t nv2a_gl_vsh_es_used_attribs(const char *const *parts, int n);
-/* GLSL ES (Vita): "attribute vec4 vN;" lines for the slots in mask. */
-const char *nv2a_gl_vsh_es_attribs(uint32_t mask);
+/* GLSL ES (Vita): "attribute vec4 vN;" lines for the slots in mask, using the
+ * compacted names vloc[N] written by nv2a_gl_vsh_es_rename. */
+const char *nv2a_gl_vsh_es_attribs(uint32_t mask, const uint8_t loc[16]);
 /* GLSL ES (Vita): the most attribute locations a program may bind (v0..v7). */
 #define NV2A_ES_MAX_LOCS 8
 /* GLSL ES (Vita): compacts the slots in mask to locations 0..n-1 (loc[N],
@@ -42,10 +43,15 @@ long nv2a_gl_vsh_es_rename(const char *src, char *dst, size_t cap,
 uint32_t nv2a_gl_es_varying_mask(const char *fsrc);
 /* GLSL ES (Vita): the fragment declarations ("varying ...;" lines) for mask. */
 const char *nv2a_gl_es_varying_text(uint32_t mask);
-/* GLSL ES (Vita): the c[] rows the program at prog[start..slots) reads or
- * writes (1..192); c is declared with this many rows, and uploaded as many. */
+/* GLSL ES (Vita): the span of c[] rows the program at prog[start..slots)
+ * reads or writes (1..192); *base gets the lowest literal index read (0 for
+ * relative addressing / constant writes). c is declared with this many rows,
+ * rebased by *base, and uploaded from &vp_consts[*base]. */
 uint32_t nv2a_gl_vsh_const_rows(const uint32_t (*prog)[4], uint32_t slots,
-                                uint32_t start);
+                                uint32_t start, uint32_t *base);
+/* GLSL ES (Vita): rebase c[] literals by `base` during the next
+ * nv2a_gl_vsh_program call (must be idle again, base 0, on other paths). */
+void nv2a_gl_vsh_es_set_c_base(uint32_t base);
 /* GLSL ES (Vita): the vertex prelude for a program whose vertex parts are
  * parts[0..n) and whose fragment source is fsrc: declares what the parts
  * reference (c[rows]) and the varyings in nv2a_gl_es_varying_mask(fsrc).

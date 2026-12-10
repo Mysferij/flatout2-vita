@@ -308,8 +308,13 @@ static void tex_fetch(Out *o, int t, uint32_t mode, const Nv2aPshKey *k)
             emit(o, "    vec4 T%d = vec4(0.0);\n", t);
         break;
     default: {                                       /* 2D (+ the rest, for now) */
-        emit(o, "    vec2 tc%d = (abs(vT%d.w) > 1e-8 && %d == 1) ? vT%d.xy / vT%d.w : vT%d.xy;\n",
-             t, t, mode == 1 ? 1 : 0, t, t, t);
+        /* Emit the divide-by-w at C level instead of `&& N == 1`: a constant
+         * compare inside the GLSL trips VitaGL's Cg parser. */
+        if (mode == 1)
+            emit(o, "    vec2 tc%d = (abs(vT%d.w) > 1e-8) ? vT%d.xy / vT%d.w : vT%d.xy;\n",
+                 t, t, t, t);
+        else
+            emit(o, "    vec2 tc%d = vT%d.xy;\n", t, t);
         emit(o, "    vec4 T%d = " NV2A_TEX "(t%d, tc%d * u_tscale[%d]);\n", t, t, t, t);
         break;
     }
@@ -330,6 +335,15 @@ static void tex_fetch(Out *o, int t, uint32_t mode, const Nv2aPshKey *k)
     "    else f = u_fogp.x + exp2(-d * d * u_fogp.y * u_fogp.y * 32.0) - 1.5;\n" \
     "    if (m >= 3) f = abs(f);\n" \
     "    return clamp(f, 0.0, 1.0);\n" \
+    "}\n"
+
+/* Vita/ES fog: SceShaccCg rejects `int m`, exp2 and extreme literals in the
+ * fragment stage; a plain linear clamp is enough to link and looks fine. */
+#define NV2A_FOG_GLSL_ES \
+    "float nv2a_fog(float d) {\n" \
+    "    if (u_fogp.w < 0.5) return clamp(d, 0.0, 1.0);\n" \
+    "    if (u_fogp.w < 1.5) return 1.0;\n" \
+    "    return clamp(u_fogp.x + d * u_fogp.y - 1.0, 0.0, 1.0);\n" \
     "}\n"
 
 void nv2a_fog_params(const uint32_t *regs, uint32_t xform, float out[4])
@@ -357,32 +371,16 @@ void nv2a_fog_params(const uint32_t *regs, uint32_t xform, float out[4])
 }
 
 #if defined(__vita__)
-/* The ES header declares all seven varyings; the body is known only now, so
- * cut the two header lines down to the varyings it reads. The vertex side
- * (nv2a_gl_vsh_es_prelude) declares the same set, or the link fails. buf is
- * NUL-terminated with len bytes in use; returns the new length. */
+/* SceGxmShaderPatcher binds vertex and fragment varyings by name and rejects
+ * a pair whose streams differ (VitaGL gives no log).  The ES header above
+ * declares all seven, so leave it intact: the vertex prelude
+ * (nv2a_gl_vsh_es_prelude) declares the identical fixed set.  Trimming each
+ * side down to what it reads produced mismatched sets -> link ok=0. */
 static size_t psh_es_trim(char *buf, size_t len, size_t cap)
 {
-    static const char a[] =
-        "varying vec4 vD0; varying vec4 vD1; varying vec4 vT0; varying vec4 vT1;\n";
-    static const char b[] =
-        "varying vec4 vT2; varying vec4 vT3; varying float vFog;\n";
-    char *p = strstr(buf, a);
-    char *e;
-    const char *t;
-    size_t old, add;
-
-    if (!p || strncmp(p + sizeof a - 1, b, sizeof b - 1) != 0)
-        return len;             /* header not as emitted: leave it alone */
-    e = p + (sizeof a - 1) + (sizeof b - 1);
-    t = nv2a_gl_es_varying_text(nv2a_gl_es_varying_mask(buf));
-    old = (size_t)(e - p);
-    add = strlen(t);
-    if (len - old + add + 1 > cap)
-        return len;
-    memmove(p + add, e, (buf + len + 1) - e);
-    memcpy(p, t, add);
-    return len - old + add;
+    (void)buf;
+    (void)cap;
+    return len;
 }
 
 /* Identifier token in s (not part of a longer name). */
@@ -503,9 +501,9 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
         "uniform vec4 u_c0[8]; uniform vec4 u_c1[8];\n"
         "uniform vec4 u_fc0; uniform vec4 u_fc1;\n"
         "uniform vec4 u_fogcolor;\n"
-        "uniform int u_alpha_func; uniform float u_alpha_ref;\n"
+        "uniform float u_alpha_func; uniform float u_alpha_ref;\n"
         "uniform vec4 u_fogp;\n"
-        NV2A_FOG_GLSL
+        NV2A_FOG_GLSL_ES
         "void main() {\n"
         "    vec4 fragColor;\n");
 #else
@@ -555,10 +553,35 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
         emit(&o, "    float fG = "); final_input(&o, cw1 >> 8, 1, k); emit(&o, ";\n");
         emit(&o, "    fragColor = vec4(fA * fB + (1.0 - fA) * fC + fD, fG);\n");
     }
+#if defined(__vita__)
+    /* SceGxmShaderPatcher matches VS outputs to FS inputs by count/name and
+     * silently fails (ok=0, no log) when Cg's dead-code pass pruned different
+     * varyings on the two sides. Touch every varying here (times 1e-20, so the
+     * image is unchanged) to keep the same seven live in both shaders. */
+    if (!nv2a_shader_vk)
+        emit(&o, "    fragColor += (vT1 + vT2 + vT3 + vec4(vFog)) * 1e-20;\n");
+#endif
     emit(&o,
         "    fragColor = clamp(fragColor, 0.0, 1.0);\n"
         NV2A_FRAG_OUT
-        "    float ar = fragColor.a * 255.0;\n"
+        "    float ar = fragColor.a * 255.0;\n");
+#if defined(__vita__)
+    /* SceShaccCg rejects the integer uniform + bool-pass alpha test; use plain
+     * float comparisons against the reference (u_alpha_func is a float now). */
+    if (!nv2a_shader_vk) {
+        emit(&o,
+            "    if (u_alpha_func > 511.5) {\n"
+            "        if (u_alpha_func < 512.5) discard;\n"
+            "        else if (u_alpha_func < 513.5) { if (!(ar <  u_alpha_ref)) discard; }\n"
+            "        else if (u_alpha_func < 514.5) { if (!(abs(ar - u_alpha_ref) < 0.5)) discard; }\n"
+            "        else if (u_alpha_func < 515.5) { if (!(ar <= u_alpha_ref)) discard; }\n"
+            "        else if (u_alpha_func < 516.5) { if (!(ar >  u_alpha_ref)) discard; }\n"
+            "        else if (u_alpha_func < 517.5) { if (!(abs(ar - u_alpha_ref) >= 0.5)) discard; }\n"
+            "        else if (u_alpha_func < 518.5) { if (!(ar >= u_alpha_ref)) discard; }\n"
+            "    }\n");
+    } else
+#endif
+    emit(&o,
         "    bool pass = true;\n"
         /* Decimal: the NV2A alpha func values are 0x200..0x206 (512..518),
          * but vitashark's GLSL front end is only ever fed decimal here. */
@@ -569,8 +592,8 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
         "    else if (u_alpha_func == 516) pass = ar >  u_alpha_ref;\n"
         "    else if (u_alpha_func == 517) pass = ar != u_alpha_ref;\n"
         "    else if (u_alpha_func == 518) pass = ar >= u_alpha_ref;\n"
-        "    if (!pass) discard;\n"
-        "}\n");
+        "    if (!pass) discard;\n");
+    emit(&o, "}\n");
     if (o.overflow)
         return -1;
 #if defined(__vita__)

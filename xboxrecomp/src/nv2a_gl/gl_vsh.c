@@ -58,6 +58,17 @@ static uint32_t f(const uint32_t *t, int dw, int pos, int bits)
 static const char *const s_swz = "xyzw";
 extern int nv2a_shader_vk;
 
+/* GLSL ES (Vita): rebase the c[] constant array by this many rows.  The SGX543
+ * has only 128 vertex uniform vectors, so a program that reads e.g. c[58..124]
+ * is declared as c[67] and its literal indices shifted down by 58.  Zero on
+ * every other path (and for relative addressing / constant writes, which are
+ * left at the full 192).  Set immediately before nv2a_gl_vsh_program(). */
+static uint32_t s_es_c_base;
+void nv2a_gl_vsh_es_set_c_base(uint32_t base)
+{
+    s_es_c_base = base;
+}
+
 /* Source A (0), B (1) or C (2) as a GLSL vec4 expression. */
 static void src(Out *o, const uint32_t *t, int which, int consts_local)
 {
@@ -97,7 +108,8 @@ static void src(Out *o, const uint32_t *t, int which, int consts_local)
         if (f(t, 3, 1, 1))
             emit(o, "%s[%sclamp(%u + a0, 0, 191)].%s", arr, base, ci, comp);
         else
-            emit(o, "%s[%s%u].%s", arr, base, ci < 192 ? ci : 191, comp);
+            emit(o, "%s[%s%u].%s", arr, base,
+                 (ci < 192 ? ci : 191) - s_es_c_base, comp);
     } else {
         emit(o, "vec4(0.0).%s", comp);
     }
@@ -417,10 +429,15 @@ const char *nv2a_gl_vsh_prelude(void)
 
 #define NV2A_VSH_MAIN(set_ib) \
     "void main() {\n" \
-    "    R0 = R1 = R2 = R3 = R4 = R5 = R6 = R7 = R8 = R9 = R10 = R11 = vec4(0.0);\n" \
-    "    oPos = o1 = o2 = oFog = oPts = vec4(0.0);\n" \
-    "    oD0 = oD1 = oB0 = oB1 = vec4(0.0, 0.0, 0.0, 1.0);\n" \
-    "    oT0 = oT1 = oT2 = oT3 = vec4(0.0, 0.0, 0.0, 1.0);\n" \
+    "    R0 = vec4(0.0); R1 = vec4(0.0); R2 = vec4(0.0); R3 = vec4(0.0);\n" \
+    "    R4 = vec4(0.0); R5 = vec4(0.0); R6 = vec4(0.0); R7 = vec4(0.0);\n" \
+    "    R8 = vec4(0.0); R9 = vec4(0.0); R10 = vec4(0.0); R11 = vec4(0.0);\n" \
+    "    oPos = vec4(0.0); o1 = vec4(0.0); o2 = vec4(0.0);\n" \
+    "    oFog = vec4(0.0); oPts = vec4(0.0);\n" \
+    "    oD0 = vec4(0.0, 0.0, 0.0, 1.0); oD1 = vec4(0.0, 0.0, 0.0, 1.0);\n" \
+    "    oB0 = vec4(0.0, 0.0, 0.0, 1.0); oB1 = vec4(0.0, 0.0, 0.0, 1.0);\n" \
+    "    oT0 = vec4(0.0, 0.0, 0.0, 1.0); oT1 = vec4(0.0, 0.0, 0.0, 1.0);\n" \
+    "    oT2 = vec4(0.0, 0.0, 0.0, 1.0); oT3 = vec4(0.0, 0.0, 0.0, 1.0);\n" \
     set_ib \
     "    nv2a_program();\n" \
     "    float w = abs(oPos.w) < 1e-6 ? 1e-6 : oPos.w;\n" \
@@ -462,28 +479,35 @@ const char *nv2a_gl_vsh_fixed(void)
 }
 
 #if defined(__vita__)
+/* VitaGL's Cg front end is picky about extreme single-precision literals; the
+ * ES path uses tame ones (the exact clamp edges do not matter visually). */
 static const char s_vita_vsh_prelude[] =
     "vec4 R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11;\n"
-    "vec4 oPos, o1, o2, oFog, oPts, oB0, oB1, oT0, oT1, oT2, oT3;\n"
-    "float nv2a_rcp(float x) { return x != 0.0 ? 1.0 / x : 1.884467e+19; }\n"
+    "vec4 oPos, o1, o2, oD0, oD1, oFog, oPts, oB0, oB1, oT0, oT1, oT2, oT3;\n"
+    "float nv2a_rcp(float x) { return x != 0.0 ? 1.0 / x : 1.0e10; }\n"
     "float nv2a_rcc(float x) {\n"
-    "    float y = nv2a_rcp(x); float a = clamp(abs(y), 5.42101e-20, 1.884467e+19);\n"
+    "    float y = nv2a_rcp(x); float a = clamp(abs(y), 1.0e-10, 1.0e10);\n"
     "    return y < 0.0 ? -a : a;\n"
-    "}\n"
-    "vec4 nv2a_exp(float x) { float f = floor(x); return vec4(exp2(f), x - f, exp2(x), 1.0); }\n"
-    "vec4 nv2a_log(float x) {\n"
-    "    float a = abs(x);\n"
-    "    if (a == 0.0) return vec4(-1.884467e+19, 1.0, -1.884467e+19, 1.0);\n"
-    "    float e = floor(log2(a));\n"
-    "    return vec4(e, a / exp2(e), log2(a), 1.0);\n"
-    "}\n"
-    "vec4 nv2a_lit(vec4 s) {\n"
-    "    float lx = max(s.x, 0.0), ly = max(s.y, 0.0), w = clamp(s.w, -127.996, 127.996);\n"
-    "    return vec4(1.0, lx, (lx > 0.0 && ly > 0.0) ? exp2(w * log2(ly)) : 0.0, 1.0);\n"
     "}\n"
     "vec4 nv2a_clip(vec3 sw, float w) {\n"
     "    float z = sw.z * u_surf.z * 2.0 - w;\n"
     "    return vec4(sw.x * u_surf.x - w, sw.y * u_surf.y - w, clamp(z, -abs(w), abs(w)), w);\n"
+    "}\n";
+/* ILU helpers are included only when the program body calls them: VitaGL's
+ * parser chokes on exp2/log2 in shaders that never use them. */
+static const char s_vita_helper_exp[] =
+    "vec4 nv2a_exp(float x) { float f = floor(x); return vec4(exp2(f), x - f, exp2(x), 1.0); }\n";
+static const char s_vita_helper_log[] =
+    "vec4 nv2a_log(float x) {\n"
+    "    float a = abs(x);\n"
+    "    if (a == 0.0) return vec4(-1.0e10, 1.0, -1.0e10, 1.0);\n"
+    "    float e = floor(log2(a));\n"
+    "    return vec4(e, a / exp2(e), log2(a), 1.0);\n"
+    "}\n";
+static const char s_vita_helper_lit[] =
+    "vec4 nv2a_lit(vec4 s) {\n"
+    "    float lx = max(s.x, 0.0), ly = max(s.y, 0.0), w = clamp(s.w, -127.996, 127.996);\n"
+    "    return vec4(1.0, lx, (lx > 0.0 && ly > 0.0) ? exp2(w * log2(ly)) : 0.0, 1.0);\n"
     "}\n";
 
 static int es_ident_char_2(char c)
@@ -560,16 +584,63 @@ uint32_t nv2a_gl_vsh_es_used_attribs(const char *const *parts, int n)
     return mask;
 }
 
-const char *nv2a_gl_vsh_es_attribs(uint32_t mask)
+const char *nv2a_gl_vsh_es_attribs(uint32_t mask, const uint8_t loc[16])
 {
     static char buf[512];
     size_t o = 0;
     int i;
     buf[0] = 0;
+    /* VitaGL translates to NVIDIA Cg, where v0..v15 are the built-in vertex
+     * input registers: declaring `attribute vec4 v1;` makes the Cg linker
+     * reject the program. Prefix them so the names are ordinary. */
     for (i = 0; i < 16; i++)
         if (mask & (1u << i))
-            o += (size_t)snprintf(buf + o, sizeof buf - o, "attribute vec4 v%d;\n", i);
+            o += (size_t)snprintf(buf + o, sizeof buf - o,
+                                  "attribute vec4 a_v%u;\n", (unsigned)loc[i]);
     return buf;
+}
+
+/* GLSL ES (Vita): the span of c[] rows the program touches.  *base receives
+ * the lowest literal index read (so the array can be declared c[count] and
+ * uploaded from &vp_consts[*base]); it is 0 for relative addressing and for
+ * constant writes, which keep the full 192 rows.  The count keeps the uniform
+ * array inside the PowerVR/VitaGL vertex-uniform budget (128 vec4). */
+uint32_t nv2a_gl_vsh_const_rows(const uint32_t (*prog)[4], uint32_t slots,
+                                uint32_t start, uint32_t *base)
+{
+    uint32_t pc, max = 0, min = 0xFFFFFFFFu;
+
+    *base = 0;
+    for (pc = start; pc < slots; pc++) {
+        const uint32_t *t = prog[pc];
+        int which;
+        for (which = 0; which < 3; which++) {
+            uint32_t mux = which == 0 ? f(t, 2, 26, 2)
+                         : which == 1 ? f(t, 2, 11, 2)
+                                      : f(t, 3, 28, 2);
+            uint32_t ci;
+            if (mux != 3)
+                continue;
+            if (f(t, 3, 1, 1)) {        /* relative: any of the 192 rows */
+                return 192;
+            }
+            ci = f(t, 1, 13, 8);
+            if (ci > 191) ci = 191;
+            if (ci > max) max = ci;
+            if (ci < min) min = ci;
+        }
+        if (f(t, 3, 12, 4) && !f(t, 3, 11, 1)) {    /* write to a constant */
+            /* The generated body copies the whole c[] into a local cl[192]
+             * before any constant write, so the array must be all 192 rows. */
+            return 192;
+        }
+        if (f(t, 3, 0, 1))
+            break;
+    }
+    if (min > max)                      /* the program reads no constant */
+        return 1;
+    *base = min;
+    return max - min + 1;
 }
 
 int nv2a_gl_vsh_es_locs(uint32_t mask, uint8_t loc[16])
@@ -600,7 +671,8 @@ long nv2a_gl_vsh_es_rename(const char *src, char *dst, size_t cap,
                 q++;
             }
             if (!es_ident_char_2(*q) && num < 16 && (mask & (1u << num))) {
-                int w = snprintf(dst + o, cap > o ? cap - o : 0, "v%u", (unsigned)loc[num]);
+                /* Rename to the Cg-safe prefixed name (see es_attribs). */
+                int w = snprintf(dst + o, cap > o ? cap - o : 0, "a_v%u", (unsigned)loc[num]);
                 if (w < 0 || o + (size_t)w >= cap) return -1;
                 o += (size_t)w;
                 s = q;
@@ -620,23 +692,25 @@ const char *nv2a_gl_vsh_es_prelude(const char *const *parts, int n,
 {
     static char buf[16384];
     size_t o = 0;
-    uint32_t vmask = nv2a_gl_es_varying_mask(fsrc);
+    /* SceGxmShaderPatcher binds the vertex and fragment varying streams by
+     * name and wants *the same fixed set on both sides*.  VitaGL's front end
+     * gives no log when a pair mismatches, and trimming each side to only the
+     * varyings it reads produced different sets -> link ok=0.  Both the vertex
+     * prelude and the fragment prelude (psh_es_trim, now a no-op) therefore
+     * declare all seven, whether or not the body writes/reads every one. */
     int i, has_m = 0, has_vpoff = 0;
     static const char *const vdecl[7] = {
         "varying vec4 vD0;\n", "varying vec4 vD1;\n", "varying vec4 vT0;\n",
         "varying vec4 vT1;\n", "varying vec4 vT2;\n", "varying vec4 vT3;\n",
         "varying float vFog;\n"
     };
-    static const char *const vdead[7] = {
-        "vec4 vD0;\n", "vec4 vD1;\n", "vec4 vT0;\n",
-        "vec4 vT1;\n", "vec4 vT2;\n", "vec4 vT3;\n",
-        "float vFog;\n"
-    };
+    (void)fsrc;
     for (i = 0; i < n; i++) {
         if (parts[i] && es_has_token_2(parts[i], "u_m")) has_m = 1;
         if (parts[i] && es_has_token_2(parts[i], "u_vpoff")) has_vpoff = 1;
     }
-    if (!rows || rows > 64) rows = 16;
+    if (!rows) rows = 1;
+    if (rows > 192) rows = 192;
     o += (size_t)snprintf(buf + o, sizeof buf - o,
         "precision highp float;\n"
         "uniform vec4 u_surf;\n"
@@ -646,11 +720,19 @@ const char *nv2a_gl_vsh_es_prelude(const char *const *parts, int n,
         o += (size_t)snprintf(buf + o, sizeof buf - o, "uniform vec4 u_m[4];\n");
     if (has_vpoff)
         o += (size_t)snprintf(buf + o, sizeof buf - o, "uniform vec4 u_vpoff;\n");
-    for (i = 0; i < 7; i++) {
-        const char *line = (vmask & (1u << i)) ? vdecl[i] : vdead[i];
-        o += (size_t)snprintf(buf + o, sizeof buf - o, "%s", line);
-    }
+    for (i = 0; i < 7; i++)
+        o += (size_t)snprintf(buf + o, sizeof buf - o, "%s", vdecl[i]);
     o += (size_t)snprintf(buf + o, sizeof buf - o, "%s", s_vita_vsh_prelude);
+    /* ILU helpers only if the program body (parts[0]) actually calls them. */
+    for (i = 0; i < n; i++) {
+        if (!parts[i]) continue;
+        if (es_has_token_2(parts[i], "nv2a_exp"))
+            o += (size_t)snprintf(buf + o, sizeof buf - o, "%s", s_vita_helper_exp);
+        if (es_has_token_2(parts[i], "nv2a_log"))
+            o += (size_t)snprintf(buf + o, sizeof buf - o, "%s", s_vita_helper_log);
+        if (es_has_token_2(parts[i], "nv2a_lit"))
+            o += (size_t)snprintf(buf + o, sizeof buf - o, "%s", s_vita_helper_lit);
+    }
     return o < sizeof buf ? buf : NULL;
 }
 #endif
