@@ -25,6 +25,7 @@
 #include <stddef.h>   /* ptrdiff_t */
 #include <stdlib.h>
 #include <string.h>
+#include "kernel.h"   /* Sleep, and the Win32 shim types */
 
 /* Host pointer for a guest VA, as XBOX_PTR gives it (xbox_memory_layout.c).
  * On Vita the contiguous window and the NV2A registers are separate host
@@ -118,8 +119,9 @@ static const struct { uint32_t m; const char *name; } NV097_NAMES[] = {
     { 0x1760, "SET_VERTEX_DATA_ARRAY_FORMAT" },
     { 0x17FC, "SET_BEGIN_END" },
     { 0x1800, "ARRAY_ELEMENT16" },
-    { 0x1808, "INLINE_ARRAY" },
+    { 0x1808, "ARRAY_ELEMENT32" },
     { 0x1810, "DRAW_ARRAYS" },
+    { 0x1818, "INLINE_ARRAY" },
     { 0x1B00, "SET_TEXTURE_OFFSET" },
     { 0x1B04, "SET_TEXTURE_FORMAT" },
     { 0x1B08, "SET_TEXTURE_ADDRESS" },
@@ -219,6 +221,75 @@ static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
     }
     return 1;
 }
+/* Where the ring is, against where D3D's prebuilt command blocks are.
+ *
+ * The pushbuffer is a small ring around DMA_PUT. XDK D3D also sends state and
+ * vertex-program uploads through prebuilt pushbuffer blocks that it patches
+ * (their tail jumps to the ring continuation) for each submit. Those blocks
+ * live in the heap at ~0x0178xxxx, well over 8 MB above the ring here.
+ *
+ * The walk has to stop at the ring's write frontier, like the GPU does. A
+ * prebuilt block can jump to a ring address the title has not reached yet:
+ * D3D advances PUT while the frame is still being built, and the executor
+ * sampled PUT before it started walking. Reading past it is what produced
+ * the floats that decoded as commands (0x3E300000 as an old-style jump to
+ * 0x1E300000, 0x42EC0000 as a 187-parameter SET_OBJECT); FlatOut 2 lost its
+ * 3D for good at the main-menu video when that happened. The earlier attempt
+ * also threw away valid returns that were only 8-17 KB past the sampled PUT,
+ * which dropped the draw and the flip of every affected frame.
+ *
+ * So DMA_PUT is re-read as the walk goes. A forward jump beyond the current
+ * PUT waits briefly for the title to write it (the GPU stalls at the frontier
+ * too). A ring address *behind* the window this walk was given is a stale
+ * return from a block D3D repatched for another submit, and is skipped.
+ * Prebuilt heap blocks far from the ring are always followed. */
+#define PB_RING_WINDOW (8u * 1024u * 1024u)
+/* How long the walk will wait at the write frontier for the title to finish
+ * a forward jump / a packet's parameters. D3D advances PUT while the frame is
+ * still being built, so a continuation a few KB ahead can take a tile of the
+ * frame to appear; on Vita 4 ms was short (frames are ~30 ms) and the walk
+ * resynced past live geometry. The GPU stalls at the frontier too. */
+#define PB_PUT_WAIT_MS 16
+static uint32_t pb_live_put(volatile uint32_t *dma_put, uint32_t put)
+{
+    uint32_t lp;
+    if (!dma_put)
+        return put;
+    lp = *dma_put & PB_PHYS_MASK;
+    return (lp > put && lp < PB_RAM_BYTES) ? lp : put;   /* forward only */
+}
+static int pb_near_ring(uint32_t a, uint32_t put)
+{
+    return (a > put ? a - put : put - a) < PB_RING_WINDOW;
+}
+static int pb_in_window(uint32_t a, uint32_t start, uint32_t put)
+{
+    if (put >= start)
+        return a >= start && a < put;     /* one forward segment */
+    return a >= start || a < put;         /* ring wrapped: tail, then head */
+}
+static void pb_stale_ring(uint32_t at, uint32_t start, uint32_t put)
+{
+    static unsigned total;
+    unsigned k;
+    if (++total > 16 && total % 100 != 0)
+        return;
+    fprintf(stderr, "  [PB] stale ring #%u at 0x%08X (PUT 0x%08X, start 0x%08X)"
+                    "; resync\n", total, at, put, start);
+    if (total <= 4) {
+        for (k = 0; k < PB_HIST && k < s_hist_n; k++) {
+            unsigned i = (s_hist_n - 1 - k) % PB_HIST;
+            fprintf(stderr, "  [PB]   earlier header 0x%08X at 0x%08X\n",
+                    s_hist[i].w, s_hist[i].at);
+        }
+        for (k = 0; k < PB_HIST && k < s_flow_n; k++) {
+            unsigned i = (s_flow_n - 1 - k) % PB_HIST;
+            fprintf(stderr, "  [PB]   earlier flow 0x%08X at 0x%08X -> 0x%08X\n",
+                    s_flow[i].w, s_flow[i].at, s_flow[i].to);
+        }
+    }
+}
+
 static uint32_t s_get = 0xFFFFFFFFu, s_ret;
 static int      s_in_call;
 
@@ -239,8 +310,9 @@ void nv2a_pb_scan(uint32_t put_phys)
      * not from offset + VA: the pushbuffer lives in the contiguous window,
      * which on Vita is its own allocation. */
     const uint8_t *ram;
-    volatile uint32_t *dma_get;
+    volatile uint32_t *dma_get, *dma_put;
     uint32_t put = put_phys & PB_PHYS_MASK;
+    uint32_t start;
     uint32_t words = 0, jumps = 0, unknown = 0;
 
     if (s_exec_enabled < 0) {
@@ -251,16 +323,51 @@ void nv2a_pb_scan(uint32_t put_phys)
         return;
     ram = (const uint8_t *)xbox_GuestPtr(0x80000000u);
     dma_get = (volatile uint32_t *)xbox_GuestPtr(0xFD800044u);
+    dma_put = (volatile uint32_t *)xbox_GuestPtr(0xFD800040u);
     if (!ram || (s_exec_enabled && !dma_get))
         return;   /* no RAM or NV2A block: nothing to walk */
     if (s_get == 0xFFFFFFFFu) {               /* never resynced: start at PUT */
         s_get = put;
         return;
     }
+    start = s_get;                            /* ring range this walk was given */
 
     while (s_get != put) {
         uint32_t at = s_get, target;
         uint32_t w;
+
+        /* The title keeps writing while this walks: take the current write
+         * frontier, not the one the caller sampled before execution. */
+        put = pb_live_put(dma_put, put);
+
+        /* A ring address outside the window this walk was given is either
+         * ahead of the write frontier (the title is writing it right now) or
+         * a stale return from a block repatched for another submit. The
+         * former is waited for -- the GPU stalls there too --; only the
+         * latter is skipped. Checked before DMA_GET is written, so GET is
+         * never handed a position we are not about to execute. */
+        if (pb_near_ring(s_get, put) && !pb_in_window(s_get, start, put)) {
+            if (put >= start && s_get > put) {
+                /* Forward, not written yet: give the title a few ms to
+                 * catch up (the observed returns are 8-17 KB ahead). A
+                 * stale return is never written, so it falls through. */
+                int i;
+                for (i = 0; i < PB_PUT_WAIT_MS && put <= s_get; i++) {
+                    Sleep(1);
+                    put = pb_live_put(dma_put, put);
+                }
+                if (put > s_get)
+                    continue;
+            }
+            pb_stale_ring(s_get, start, put);
+            s_get = put;
+            break;
+        }
+
+        if (s_get >= PB_RAM_BYTES) {
+            s_get = put;
+            break;
+        }
 
         /* DMA_GET follows the walk, as the hardware's does. Written only once
          * the walk reached PUT, it lagged by whatever the walk had read --
@@ -273,10 +380,6 @@ void nv2a_pb_scan(uint32_t put_phys)
         if (s_exec_enabled)
             *dma_get = s_get;
 
-        if (s_get >= PB_RAM_BYTES) {
-            s_get = put;
-            break;
-        }
         w = *(const uint32_t *)(ram + s_get);
         s_hist[s_hist_n % PB_HIST].at = at;
         s_hist[s_hist_n % PB_HIST].w = w;
@@ -326,6 +429,26 @@ void nv2a_pb_scan(uint32_t put_phys)
             uint32_t subch  = (w >> 13) & 7u;
             uint32_t method =  w & 0x1FFCu;
             int noninc = (w & 0xE0000000u) == 0x40000000u;
+
+            /* A ring packet whose parameters run past PUT is not finished
+             * being written: reading them would take the next submit's data
+             * for this one (and a float there decodes as a header of its
+             * own). Wait for the frontier as above; prebuilt heap blocks are
+             * not bounded by PUT. */
+            if (put >= start && pb_near_ring(at, put)
+                && (uint64_t)s_get + (uint64_t)count * 4 > put) {
+                int i;
+                for (i = 0; i < PB_PUT_WAIT_MS
+                     && (uint64_t)s_get + (uint64_t)count * 4 > put; i++) {
+                    Sleep(1);
+                    put = pb_live_put(dma_put, put);
+                }
+                if ((uint64_t)s_get + (uint64_t)count * 4 > put) {
+                    pb_stale_ring(at, start, put);
+                    s_get = put;
+                    break;
+                }
+            }
 
             if (s_exec_enabled && !s_survey && count > 1
                 && s_get + count * 4 <= PB_RAM_BYTES

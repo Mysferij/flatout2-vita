@@ -196,6 +196,10 @@ static GLint to_stored(uint32_t v, uint32_t p, uint32_t l)
 static GlSurf  s_surf[GL_MAX_SURF];
 static GlSurf *s_last;                  /* last surface drawn or cleared */
 static int     s_drew_any;              /* the title has drawn something */
+/* Rate-limited (1 Hz) 3D/overlay probe: how many raw batches reached the GL
+ * back end since the last report, and into which surface, so a missing menu
+ * 3D can be told apart from the video overlay covering it. */
+static uint32_t s_dbg_draws, s_dbg_va, s_dbg_w, s_dbg_h;
 
 static int s_watch_hit;
 
@@ -2092,6 +2096,10 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     if (!s)
         return;
     s_drew_any = 1;
+    s_dbg_draws++;
+    s_dbg_va = b->surface.color_va;
+    s_dbg_w = s->w;
+    s_dbg_h = s->h;
     psh_key(r, &pk);
     if (s_trace) {
         /* Texture modes not yet done in gl_psh.c: bump, dot product, cube. */
@@ -3306,7 +3314,14 @@ static void nv2a_gl_overlay_tick(void)
         ovl_wake_worker();
     }
 
-    if (!s_q_on &&
+    /* Present an overlay frame here only when the title has stopped flipping
+     * (a full-screen movie). While the title still renders -- the menu that
+     * plays bg_mainn.xmv as a background and draws the 3D cars on top -- its
+     * own gl_flip already composites the video (keyed, under the 3D); letting
+     * this thread present too drew the video *plain over* the scene, hiding
+     * the 3D at the video's frame rate. The Vulkan path does the same 100 ms
+     * test (nv2a_vk_overlay_tick). */
+    if (!s_q_on && hz_now() - s_guest_flip_ns >= 100000000ull &&
         __atomic_load_n(&s_ovl_gen, __ATOMIC_ACQUIRE) !=
             __atomic_load_n(&s_ovl_seen, __ATOMIC_ACQUIRE)) {
         s_overlay_flip = 1;
@@ -3476,6 +3491,36 @@ static void gl_flip(void)
     glColorMask(1, 1, 1, 1);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
+    {
+        /* Once a second: did 3D batches reach GL since the last report, into
+         * which surface, is the scene presented, and what does it hold where
+         * the video is keyed in? Tells "no 3D drawn" from "overlay covers
+         * it". Corner == 0 means the title cleared to the video key (black);
+         * a non-black corner with keyed=1 means the key is wrong. */
+        static uint64_t dbg_ns;
+        static unsigned dbg_lines;
+        uint64_t now = hz_now();
+        if (s_dbg_draws && now - dbg_ns > 1000000000ull && dbg_lines < 200u) {
+            uint32_t c = 0xDEADBEEFu, m = 0xDEADBEEFu;
+            int keyed = s_ovl_active && s_ovl_tex && !s_overlay_flip
+                        && (s_ovl_fmt & (1u << 20));
+            if (s && s->fbo) {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
+                glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &c);
+                glReadPixels((GLint)(s->w / 2), (GLint)(s->h / 2), 1, 1,
+                             GL_RGBA, GL_UNSIGNED_BYTE, &m);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            }
+            dbg_ns = now; dbg_lines++;
+            fprintf(stderr, "[GL3D] draws=%u last=0x%08X %ux%u present=0x%08X"
+                            " %ux%u keyed=%d ovl=%d fmt=%08X corner=%08X center=%08X\n",
+                    s_dbg_draws, s_dbg_va, s_dbg_w, s_dbg_h,
+                    s ? s->va : 0u, s ? s->w : 0u, s ? s->h : 0u,
+                    keyed, (int)s_ovl_active, s_ovl_fmt & 0xFFFFFFFFu, c, m);
+            s_dbg_draws = 0;
+        }
+    }
     if (s && s->tex) {
         static GLuint pprog = 0;
         if (!pprog) {
@@ -3514,7 +3559,10 @@ static void gl_flip(void)
             glEnableVertexAttribArray(1);
             glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, qv);
             glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, qv + 2);
-            if (s_ovl_active && s_ovl_tex && !s_overlay_flip && (s_ovl_fmt & (1u << 20))) {
+            if (s_ovl_active && s_ovl_tex && (s_ovl_fmt & (1u << 20))) {
+                /* bg_mainn: video only where the surface still holds the key,
+                 * so whatever the title drew (the 3D cars, the UI) stays on
+                 * top -- even on an overlay-driven flip. */
                 glDisableVertexAttribArray(0);
                 glDisableVertexAttribArray(1);
                 s_attr_on = 0;
