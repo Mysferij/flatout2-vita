@@ -1886,13 +1886,13 @@ static void apply_state(const uint32_t *r, int has_depth, const GlSurf *s)
     s_st_valid = 1;
 
     {
-        static int st_logged = 0;
-        if (st_logged < 25 && s && s->w == 1280 && r[0x30C / 4]) {
-            st_logged++;
-            fprintf(stderr, "[ST3D] #%d blend=%u(0x%X->0x%X) depth=%u(func=0x%X mask=%u) cull=%u(face=0x%X front=0x%X) zmax=0x%X\n",
-                    st_logged, r[0x304/4], r[0x344/4], r[0x348/4],
-                    r[0x30C/4], r[0x354/4], r[0x35C/4],
-                    r[0x308/4], r[0x39C/4], r[0x3A0/4], r[0x208/4]);
+        static int z_logged = 0;
+        if (z_logged < 20 && s && s->w == 1280 && has_depth && r[0x30C / 4] && r[0x35C / 4]) {
+            uint32_t zmax = ((r[0x208 / 4] >> 4) & 0xF) == 1 ? 0xFFFFu : 0xFFFFFFu;
+            z_logged++;
+            fprintf(stderr, "[Z3D] #%d func=0x%X mask=%u blend=%u cull=%u(face=0x%X front=0x%X) zmax=0x%X fmt=0x%X\n",
+                    z_logged, r[0x354/4], r[0x35C/4], r[0x304/4],
+                    r[0x308/4], r[0x39C/4], r[0x3A0/4], zmax, r[0x208/4]);
             fflush(stderr);
         }
     }
@@ -1941,7 +1941,13 @@ static void apply_state(const uint32_t *r, int has_depth, const GlSurf *s)
         glEnable(GL_CULL_FACE);
         glCullFace(r[0x39C / 4] ? r[0x39C / 4] : GL_BACK);
         /* Rows are top-first here, which mirrors the winding. */
+#if defined(__vita__)
+        /* nv2a_clip also negates Y on Vita (for the correct screen
+         * orientation), a second mirror: keep the title's winding. */
+        glFrontFace(r[0x3A0 / 4] == GL_CCW ? GL_CCW : GL_CW);
+#else
         glFrontFace(r[0x3A0 / 4] == GL_CCW ? GL_CW : GL_CCW);
+#endif
     } else {
         glDisable(GL_CULL_FACE);
     }
@@ -2594,7 +2600,10 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     }
     surf[0] = 2.0f / (float)s->w;
     surf[1] = 2.0f / (float)s->h;
-    surf[2] = 1.0f / (float)r[0x208/4];
+    /* oPos.z is in [0, zmax]; 0x208 is the surface format, not zmax.
+     * Dividing by the format put every fragment past the clamp (far
+     * plane), so nothing was depth-rejected. */
+    surf[2] = 1.0f / (float)zmax_of(r);
     surf[3] = 0.5f - 0.5f * (float)s->w / (float)s->pw;   /* see nv2a_snap */
     aa[0] = b->aa_sx > 0 ? b->aa_sx : 1.0f;
     aa[1] = b->aa_sy > 0 ? b->aa_sy : 1.0f;
@@ -2803,11 +2812,41 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
 
     apply_state(r, b->zeta_va != 0, s);
 #if defined(__vita__)
-    glDisable(GL_CULL_FACE);
-    if (b->xform != 1) glDisable(GL_DEPTH_TEST);
-#endif
-#if defined(__vita__)
-    if (b->xform != 1) glDisable(GL_CULL_FACE);
+    /* The initial Vita port disabled the depth test for vertex-program
+     * batches and culling for everything. With the surface scale fixed
+     * (surf[2] = 1/zmax) the title's own depth state is correct, so leave
+     * it alone; RECOMP_GL_VP_DEPTH=0 restores the old workaround, and
+     * RECOMP_GL_CULL=1 honours the title's culling. */
+    {
+        static int vp_depth = -1, cull_on = -1;
+        if (vp_depth < 0) {
+            const char *e = getenv("RECOMP_GL_VP_DEPTH");
+            const char *c = getenv("RECOMP_GL_CULL");
+            vp_depth = !(e && e[0] == '0');
+            cull_on = c && c[0] == '1';
+        }
+        if (!vp_depth && b->xform != 1)
+            glDisable(GL_DEPTH_TEST);
+        if (!cull_on)
+            glDisable(GL_CULL_FACE);
+    }
+    {
+        /* Where the 3D scene's depth goes: zeta VA, whether the backend was
+         * given a depth attachment, and what the title asked for. */
+        static uint64_t d3d_ns;
+        uint64_t now = hz_now();
+        if (b->xform == 2 && s->w == 1280 && now - d3d_ns > 2000000000ull) {
+            d3d_ns = now;
+            fprintf(stderr, "[D3D] surf=%08X zeta=%08X has=%d test=%u func=0x%X write=%u "
+                    "cull=%u face=0x%X front=0x%X fmt=0x%X zmax=0x%X surfz=%.6f "
+                    "ds=%u ds_on=%u gl_test=%d vp=%u\n",
+                    s->va, b->zeta_va, b->zeta_va != 0, r[0x30C / 4],
+                    r[0x354 / 4], r[0x35C / 4], r[0x308 / 4], r[0x39C / 4],
+                    r[0x3A0 / 4], r[0x208 / 4], zmax_of(r), surf[2],
+                    s->ds, s->ds_on, (int)glIsEnabled(GL_DEPTH_TEST), b->vp_start);
+            fflush(stderr);
+        }
+    }
 #endif
 
     glBindVertexArray(s_vao);
@@ -2978,9 +3017,24 @@ static void gl_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
     if (flags & 0x1) {
         uint32_t zmax = s_regs ? zmax_of(s_regs) : 0xFFFFFFu;
         uint32_t z = zmax == 0xFFFFu ? (zstencil & 0xFFFF) : (zstencil >> 8);
+        double dv = (double)z / (double)zmax;
+        const char *zc = getenv("RECOMP_GL_ZCLEAR");
+        if (zc)
+            dv = atof(zc);          /* probe: 0.5 shows only the near half */
         glDepthMask(1);
-        glClearDepth((double)z / (double)zmax);
+        glClearDepth(dv);
         bits |= GL_DEPTH_BUFFER_BIT;
+        if (s->w == 1280) {
+            static uint64_t cl_ns;
+            uint64_t now = hz_now();
+            if (now - cl_ns > 2000000000ull) {
+                cl_ns = now;
+                fprintf(stderr, "[CLEAR] surf=%08X flags=%X zeta=%08X z=%u/%u "
+                        "zdepth=%.6f override=%s\n", s->va, flags,
+                        rs ? rs->zeta_va : 0u, z, zmax, dv, zc ? zc : "no");
+                fflush(stderr);
+            }
+        }
     }
     if (flags & 0x2) {
         glStencilMask(0xFF);
