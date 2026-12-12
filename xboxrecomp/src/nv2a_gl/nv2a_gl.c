@@ -953,10 +953,23 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2])
     s_palette_va = s_batch->pal_va[i];
     rt = surf_find(va);
     if (rt) {
+#if defined(__vita__)
+        /* На VitaGL (SGX543) одновременное чтение и запись в один FBO (motion blur)
+         * вызывает артефакты/вспышки, а другие FBO-текстуры лежат перевёрнутыми по Y. */
+        if (s_batch && rt->va == (s_batch->surface.color_va & 0x03FFFFFFu)) {
+            bind_tex(0);
+            scale[0] = 0.0f;
+            return;
+        }
+        tex = rt->tex;
+        rt_scale(w, h, rt->w, rt->h, rt->aa_sx, rt->aa_sy, scale);
+        scale[1] = -scale[1];
+#else
         tex = rt->tex;
         /* The image the title samples is the logical one; the FBO holds it
          * at the anti-aliased size. Normalised coordinates cover both. */
         rt_scale(w, h, rt->w, rt->h, rt->aa_sx, rt->aa_sy, scale);
+#endif
     } else {
         tex = tex_get(va, color, w, h, pitch);
 #if defined(__vita__)
@@ -2209,23 +2222,17 @@ static void vp_decode_attr(const uint8_t *p, uint32_t type, uint32_t size,
 #define VP_LOC_MAX 16
 static int vita_upload_vp(const Nv2aRawBatch *b, const GlProg *gp)
 {
+    static GLuint vp_vbo[VP_LOC_MAX];
     static float *buf[VP_LOC_MAX];
     static size_t cap;
     uint32_t nv = b->vertex_count, v, a;
     int k, used[VP_LOC_MAX];
-    {
-        static int shown;
-        if (shown < 8) {
-            shown++;
-            fprintf(stderr, "[ESVP] vupload nv=%u amask=%04X loc0=%u loc1=%u\n",
-                    nv, gp->es_amask, (unsigned)gp->es_loc[0],
-                    (unsigned)gp->es_loc[9]);
-        }
-    }
 
     if (!nv) return 0;
+    if (!vp_vbo[0])
+        glGenBuffers(VP_LOC_MAX, vp_vbo);
     if (nv > cap) {
-        cap = nv + 2048;
+        cap = nv + 4096;
         for (k = 0; k < VP_LOC_MAX; k++) {
             free(buf[k]);
             buf[k] = (float *)malloc(cap * 4 * sizeof(float));
@@ -2247,37 +2254,46 @@ static int vita_upload_vp(const Nv2aRawBatch *b, const GlProg *gp)
             const uint8_t *base = b->direct[a].ptr;
             uint32_t stride = b->direct[a].stride;
             uint32_t type = b->direct[a].type, size = b->direct[a].size;
-            for (v = 0; v < nv; v++)
-                vp_decode_attr(base + (size_t)v * stride, type, size,
-                               buf[loc] + (size_t)v * 4);
+            float *dst = buf[loc];
+            if (type == 2 && size == 4 && stride == 16) {
+                memcpy(dst, base, (size_t)nv * 16);
+            } else if (type == 2 && size == 3) {
+                for (v = 0; v < nv; v++, dst += 4, base += stride) {
+                    const float *fp = (const float *)base;
+                    dst[0] = fp[0]; dst[1] = fp[1]; dst[2] = fp[2]; dst[3] = 1.0f;
+                }
+            } else if (type == 2 && size == 2) {
+                for (v = 0; v < nv; v++, dst += 4, base += stride) {
+                    const float *fp = (const float *)base;
+                    dst[0] = fp[0]; dst[1] = fp[1]; dst[2] = 0.0f; dst[3] = 1.0f;
+                }
+            } else {
+                for (v = 0; v < nv; v++)
+                    vp_decode_attr(base + (size_t)v * stride, type, size,
+                                   dst + (size_t)v * 4);
+            }
         } else if ((b->attr_present & (1u << a)) && b->attrs) {
             for (v = 0; v < nv; v++)
                 memcpy(buf[loc] + (size_t)v * 4,
                        b->attrs + ((size_t)v * NV2A_RAW_ATTRS + a) * 4, 16);
         } else {
-            /* Absent, or present but not fed as an array: the constant, as the
-             * hardware reads it. (b->attrs may be NULL on a direct-only batch;
-             * the legacy path guards it too.) */
-            for (v = 0; v < nv; v++)
-                memcpy(buf[loc] + (size_t)v * 4, b->attr_const[a], 16);
+            const float *c = b->attr_const[a];
+            float *dst = buf[loc];
+            for (v = 0; v < nv; v++, dst += 4) {
+                dst[0] = c[0]; dst[1] = c[1]; dst[2] = c[2]; dst[3] = c[3];
+            }
         }
     }
 
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    {
-        static int shown;
-        if (shown < 8) {
-            shown++;
-            fprintf(stderr, "[ESVP] vupload arrays (loc0=%d loc1=%d)\n",
-                    used[0], used[1]);
-        }
-    }
     for (k = 0; k < VP_LOC_MAX; k++) {
         attr_enable((uint32_t)k, used[k]);
-        if (used[k])
-            glVertexAttribPointer((GLuint)k, 4, GL_FLOAT, GL_FALSE, 16,
-                                  (const void *)buf[k]);
+        if (used[k]) {
+            glBindBuffer(GL_ARRAY_BUFFER, vp_vbo[k]);
+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(nv * 16), buf[k], GL_DYNAMIC_DRAW);
+            glVertexAttribPointer((GLuint)k, 4, GL_FLOAT, GL_FALSE, 16, (const void *)0);
+        }
     }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     return 1;
 }
 #undef VP_LOC_MAX
@@ -2545,6 +2561,10 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     if (!p)
         return;
 #if defined(__vita__)
+    if (p->vkey == 0xB075526B9655F7E0ULL || p->vkey == 0x3AF75BFBB5E7C690ULL)
+        return;
+#endif
+#if defined(__vita__)
     {
         /* The derby-start silent exit (no SIGSEGV) happens after the shader
          * build but before the first frame lands.  Name the draw and the
@@ -2614,10 +2634,16 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     {
         uint32_t texs = s_hz_texs;
         uint64_t t0 = hz_now();
-        for (i = 0; i < 4; i++)
+        int skip_fb_loop = 0;
+        for (i = 0; i < 4; i++) {
             bind_stage(r, (int)i, tscale[i]);
+            if (tscale[i][0] == 0.0f)
+                skip_fb_loop = 1;
+        }
         if (s_hz_texs != texs)
             s_hz_tex_ns += hz_now() - t0;
+        if (skip_fb_loop)
+            return;
     }
     for (i = 0; i < 8; i++) {
         argb_vec4(r[0xA60 / 4 + i], c0[i]);
@@ -2865,7 +2891,7 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
          * given a depth attachment, and what the title asked for. */
         static uint64_t d3d_ns;
         uint64_t now = hz_now();
-        if (b->xform == 2 && s->w == 1280 && now - d3d_ns > 2000000000ull) {
+        if (0 && b->xform == 2 && s->w == 1280 && now - d3d_ns > 2000000000ull) {
             d3d_ns = now;
             fprintf(stderr, "[D3D] surf=%08X zeta=%08X has=%d test=%u func=0x%X write=%u "
                     "cull=%u face=0x%X front=0x%X fmt=0x%X zmax=0x%X surfz=%.6f "

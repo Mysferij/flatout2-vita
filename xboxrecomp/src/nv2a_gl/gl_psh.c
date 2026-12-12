@@ -291,7 +291,7 @@ static void tex_fetch(Out *o, int t, uint32_t mode, const Nv2aPshKey *k)
         break;
     case 4: {                                        /* PASS_THROUGH -> sample 2D texture */
         emit(o, "    vec2 tc%d = (abs(vT%d.w) > 1e-8) ? vT%d.xy / vT%d.w : vT%d.xy;\n", t, t, t, t, t);
-        emit(o, "    vec4 T%d = " NV2A_TEX "(t%d, tc%d * u_tscale[%d]);\n", t, t, t, t);
+        emit(o, "    vec4 T%d = " NV2A_TEX "(t%d, vec2(tc%d.x * u_tscale[%d].x, u_tscale[%d].y < 0.0 ? (tc%d.y - 1.0) * u_tscale[%d].y : tc%d.y * u_tscale[%d].y));\n", t, t, t, t, t, t, t, t, t);
         break;
     }
     case 5:                                          /* CLIP_PLANE */
@@ -315,7 +315,7 @@ static void tex_fetch(Out *o, int t, uint32_t mode, const Nv2aPshKey *k)
                  t, t, t, t, t);
         else
             emit(o, "    vec2 tc%d = vT%d.xy;\n", t, t);
-        emit(o, "    vec4 T%d = " NV2A_TEX "(t%d, tc%d * u_tscale[%d]);\n", t, t, t, t);
+        emit(o, "    vec4 T%d = " NV2A_TEX "(t%d, vec2(tc%d.x * u_tscale[%d].x, u_tscale[%d].y < 0.0 ? (tc%d.y - 1.0) * u_tscale[%d].y : tc%d.y * u_tscale[%d].y));\n", t, t, t, t, t, t, t, t, t);
         break;
     }
     }
