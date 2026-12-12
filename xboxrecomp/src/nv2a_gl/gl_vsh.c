@@ -110,11 +110,23 @@ static void src(Out *o, const uint32_t *t, int which, int consts_local)
         /* Vulkan: one 192-constant set per instance (nv2a_vk instancing). */
         const char *base = nv2a_shader_vk && !consts_local ? "nv2a_ib + " : "";
         if (consts_local) {
+#if defined(__vita__)
+            int lo = (int)s_es_c_base;
+            if (f(t, 3, 1, 1))
+                emit(o, "cl[int(clamp(float((int)%u + a0 - %d), 0.0, 87.0))].%s", ci, lo, comp);
+            else {
+                int idx = (int)(ci < 192 ? ci : 191) - lo;
+                if (idx < 0) idx = 0;
+                if (idx > 87) idx = 87;
+                emit(o, "cl[%d].%s", idx, comp);
+            }
+#else
             /* cl[] keeps the original 0..191 numbering (constant writes). */
             if (f(t, 3, 1, 1))
                 emit(o, "cl[clamp(%u + a0, 0, 191)].%s", ci, comp);
             else
                 emit(o, "cl[%u].%s", ci < 192 ? ci : 191, comp);
+#endif
         } else {
             int lo = (int)s_es_c_base;
             int hi = lo + (int)s_es_c_rows - 1;
@@ -122,7 +134,7 @@ static void src(Out *o, const uint32_t *t, int which, int consts_local)
                 /* A relative read is clamped into the declared span; the
                  * literal is the window's base.  Indices outside it would
                  * not fit the SGX543's 128 vertex uniforms anyway. */
-                emit(o, "c[%sclamp((int)%u + a0 - %d, 0, %d)].%s",
+                emit(o, "c[%sint(clamp(float((int)%u + a0 - %d), 0.0, %d.0))].%s",
                      base, ci, lo, (int)s_es_c_rows - 1, comp);
             } else {
                 int idx = (int)(ci < 192 ? ci : 191) - lo;
@@ -182,11 +194,18 @@ int nv2a_gl_vsh_program(const uint32_t (*prog)[4], uint32_t slots,
     emit(&o, "void nv2a_program(void)\n{\n");
     emit(&o, "    int a0 = 0;\n");
     if (writes_consts) {
+#if defined(__vita__)
+        emit(&o, "    vec4 cl[88];\n    for (int i = 0; i < 88; i++) cl[i] = vec4(0.0);\n");
+        if (s_es_c_rows)
+            emit(&o, "    for (int i = 0; i < %u; i++) cl[i] = c[%si];\n",
+                 s_es_c_rows, nv2a_shader_vk ? "nv2a_ib + " : "");
+#else
         emit(&o, "    vec4 cl[192];\n    for (int i = 0; i < 192; i++) cl[i] = vec4(0.0);\n");
         if (s_es_c_rows)
             emit(&o, "    for (int i = 0; i < %u; i++) cl[%u + i] = c[%si];\n",
                  s_es_c_rows, s_es_c_base,
                  nv2a_shader_vk ? "nv2a_ib + " : "");
+#endif
     }
 
     for (pc = start; pc < slots; pc++) {

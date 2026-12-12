@@ -207,10 +207,12 @@ static int log_open(void)
 void vita_log_mem(const char *tag)
 {
     SceKernelFreeMemorySizeInfo mi = { .size = sizeof mi };
-    if (sceKernelGetFreeMemorySize(&mi) == 0)
+    if (sceKernelGetFreeMemorySize(&mi) == 0) {
         vita_log("[MEM] %s: user=%d MB cdram=%d MB phycont=%d MB", tag,
                  mi.size_user >> 20, mi.size_cdram >> 20,
                  mi.size_phycont >> 20);
+        fflush(stderr);
+    }
 }
 
 /* A hard fault on the game/render thread must leave the guest chain on the

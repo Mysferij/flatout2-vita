@@ -1463,6 +1463,10 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
                                     (unsigned long long)vkey, amask, nlocs, rows,
                                     c_base, (unsigned)err, log, vlog, flog);
                             if (rows > 1) {
+                                fprintf(stderr, "--- FULL VSH %016llX ---\n%s%s%s%s\n--- END VSH ---\n",
+                                        (unsigned long long)vkey,
+                                        vs[0] ? vs[0] : "", vs[1] ? vs[1] : "",
+                                        vs[2] ? vs[2] : "", vs[3] ? vs[3] : "");
                                 fprintf(stderr, "--- FULL FSH %016llX ---\n%s\n--- END FSH ---\n",
                                         (unsigned long long)vkey, fsrc);
                             }
@@ -1550,6 +1554,10 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
                             fprintf(stderr, "[ESVP] %016llX OK amask=%04X live=%04X"
                                             " np=%d rows=%u\n",
                                     (unsigned long long)vkey, amask, live, nlocs, rows);
+                            if (vkey == 0xCA167A923D93894AULL) {
+                                vita_log_mem("after CA167A923D93894A");
+                                fflush(stderr);
+                            }
                         }
                     } else if (!v || !fr) {
                         fprintf(stderr, "[ESVP] %016llX compile FAILED%s%s\n",
@@ -2552,8 +2560,9 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
                     derby_n, s_dbg_draws, (unsigned long long)p->vkey,
                     b->xform, b->prim, b->index_count, p->is_fallback,
                     s->w, s->h);
-            if (derby_n == 1)
-                vita_log_mem("first derby draw");
+            fflush(stderr);
+            if (derby_n == 1 || p->vkey == 0x8325C1CF7773DB63ULL)
+                vita_log_mem("derby draw");
         }
     }
 #endif
