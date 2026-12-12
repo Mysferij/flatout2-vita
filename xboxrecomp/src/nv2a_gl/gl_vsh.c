@@ -60,13 +60,18 @@ extern int nv2a_shader_vk;
 
 /* GLSL ES (Vita): rebase the c[] constant array by this many rows.  The SGX543
  * has only 128 vertex uniform vectors, so a program that reads e.g. c[58..124]
- * is declared as c[67] and its literal indices shifted down by 58.  Zero on
- * every other path (and for relative addressing / constant writes, which are
- * left at the full 192).  Set immediately before nv2a_gl_vsh_program(). */
+ * is declared as c[67] and its literal indices shifted down by 58.  Relative
+ * reads are clamped into the declared span.  Zero on every other path.  Set
+ * immediately before nv2a_gl_vsh_program(). */
 static uint32_t s_es_c_base;
+static uint32_t s_es_c_rows = 192;      /* declared c[] rows (<=88 on Vita) */
 void nv2a_gl_vsh_es_set_c_base(uint32_t base)
 {
     s_es_c_base = base;
+}
+void nv2a_gl_vsh_es_set_c_rows(uint32_t rows)
+{
+    s_es_c_rows = rows ? rows : 1;
 }
 
 /* Source A (0), B (1) or C (2) as a GLSL vec4 expression. */
@@ -102,14 +107,30 @@ static void src(Out *o, const uint32_t *t, int which, int consts_local)
         emit(o, "v%u.%s", f(t, 1, 9, 4), comp);
     } else if (mux == 3) {
         uint32_t ci = f(t, 1, 13, 8);
-        const char *arr = consts_local ? "cl" : "c";
         /* Vulkan: one 192-constant set per instance (nv2a_vk instancing). */
         const char *base = nv2a_shader_vk && !consts_local ? "nv2a_ib + " : "";
-        if (f(t, 3, 1, 1))
-            emit(o, "%s[%sclamp(%u + a0, 0, 191)].%s", arr, base, ci, comp);
-        else
-            emit(o, "%s[%s%u].%s", arr, base,
-                 (ci < 192 ? ci : 191) - s_es_c_base, comp);
+        if (consts_local) {
+            /* cl[] keeps the original 0..191 numbering (constant writes). */
+            if (f(t, 3, 1, 1))
+                emit(o, "cl[clamp(%u + a0, 0, 191)].%s", ci, comp);
+            else
+                emit(o, "cl[%u].%s", ci < 192 ? ci : 191, comp);
+        } else {
+            int lo = (int)s_es_c_base;
+            int hi = lo + (int)s_es_c_rows - 1;
+            if (f(t, 3, 1, 1)) {
+                /* A relative read is clamped into the declared span; the
+                 * literal is the window's base.  Indices outside it would
+                 * not fit the SGX543's 128 vertex uniforms anyway. */
+                emit(o, "c[%sclamp((int)%u + a0 - %d, 0, %d)].%s",
+                     base, ci, lo, (int)s_es_c_rows - 1, comp);
+            } else {
+                int idx = (int)(ci < 192 ? ci : 191) - lo;
+                if (idx < 0) idx = 0;
+                if (idx > hi - lo) idx = hi - lo;
+                emit(o, "c[%s%d].%s", base, idx, comp);
+            }
+        }
     } else {
         emit(o, "vec4(0.0).%s", comp);
     }
@@ -160,9 +181,13 @@ int nv2a_gl_vsh_program(const uint32_t (*prog)[4], uint32_t slots,
 
     emit(&o, "void nv2a_program(void)\n{\n");
     emit(&o, "    int a0 = 0;\n");
-    if (writes_consts)
-        emit(&o, "    vec4 cl[192];\n    for (int i = 0; i < 192; i++) cl[i] = c[%si];\n",
-             nv2a_shader_vk ? "nv2a_ib + " : "");
+    if (writes_consts) {
+        emit(&o, "    vec4 cl[192];\n    for (int i = 0; i < 192; i++) cl[i] = vec4(0.0);\n");
+        if (s_es_c_rows)
+            emit(&o, "    for (int i = 0; i < %u; i++) cl[%u + i] = c[%si];\n",
+                 s_es_c_rows, s_es_c_base,
+                 nv2a_shader_vk ? "nv2a_ib + " : "");
+    }
 
     for (pc = start; pc < slots; pc++) {
         const uint32_t *t = prog[pc];
@@ -609,6 +634,7 @@ uint32_t nv2a_gl_vsh_const_rows(const uint32_t (*prog)[4], uint32_t slots,
                                 uint32_t start, uint32_t *base)
 {
     uint32_t pc, max = 0, min = 0xFFFFFFFFu;
+    int rel = 0;
 
     *base = 0;
     for (pc = start; pc < slots; pc++) {
@@ -621,18 +647,12 @@ uint32_t nv2a_gl_vsh_const_rows(const uint32_t (*prog)[4], uint32_t slots,
             uint32_t ci;
             if (mux != 3)
                 continue;
-            if (f(t, 3, 1, 1)) {        /* relative: any of the 192 rows */
-                return 192;
-            }
             ci = f(t, 1, 13, 8);
             if (ci > 191) ci = 191;
+            if (f(t, 3, 1, 1))
+                rel = 1;
             if (ci > max) max = ci;
             if (ci < min) min = ci;
-        }
-        if (f(t, 3, 12, 4) && !f(t, 3, 11, 1)) {    /* write to a constant */
-            /* The generated body copies the whole c[] into a local cl[192]
-             * before any constant write, so the array must be all 192 rows. */
-            return 192;
         }
         if (f(t, 3, 0, 1))
             break;
@@ -640,6 +660,18 @@ uint32_t nv2a_gl_vsh_const_rows(const uint32_t (*prog)[4], uint32_t slots,
     if (min > max)                      /* the program reads no constant */
         return 1;
     *base = min;
+    if (rel) {
+        /* Relative addressing can reach any of the 192 rows.  The SGX543
+         * has only 128 vertex uniform vectors (and the prelude also carries
+         * the MVP etc.), so declare the largest window that fits, anchored
+         * at the lowest literal, and clamp the dynamic index into it. */
+        uint32_t span = 88;
+        if (min + span > 192)
+            span = 192 - min;
+        return span;
+    }
+    if (max - min + 1 > 88)
+        max = min + 87;
     return max - min + 1;
 }
 
@@ -710,7 +742,8 @@ const char *nv2a_gl_vsh_es_prelude(const char *const *parts, int n,
         if (parts[i] && es_has_token_2(parts[i], "u_vpoff")) has_vpoff = 1;
     }
     if (!rows) rows = 1;
-    if (rows > 192) rows = 192;
+    if (rows > 88) rows = 88;      /* SGX543: 128 vertex uniform vectors */
+    s_es_c_rows = rows;
     o += (size_t)snprintf(buf + o, sizeof buf - o,
         "precision highp float;\n"
         "uniform vec4 u_surf;\n"

@@ -420,7 +420,10 @@ static size_t psh_uniform_trim(char *buf, size_t len, size_t cap)
         { "uniform vec4 u_fc0;\n", "u_fc0" },
         { "uniform vec4 u_fc1;\n", "u_fc1" },
         { "uniform vec4 u_fogcolor;\n", "u_fogcolor" },
-        { "uniform int u_alpha_func;\n", "u_alpha_func" },
+        /* The Vita prelude emits u_alpha_func as a float (SceShaccCg
+         * rejects the integer uniform); this list rebuilds the block, so it
+         * must repeat that declaration, not the desktop int one. */
+        { "uniform float u_alpha_func;\n", "u_alpha_func" },
         { "uniform float u_alpha_ref;\n", "u_alpha_ref" },
         { "uniform vec4 u_fogp;\n", "u_fogp" },
     };

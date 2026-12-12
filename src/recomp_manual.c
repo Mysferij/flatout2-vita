@@ -1971,7 +1971,7 @@ void sub_002A941C(void)
 
 /* Fast native BFS directory lookup sub_001E62E0 (replaces 225M emulated _stricmp calls during loading!) */
 #include <strings.h>
-static void _unused_sub_001E62E0(void)
+static void sub_001E62E0_fast(void)
 {
     RecompRegs *R = recomp_get_regs();
     uint32_t sp = R->r_esp;
@@ -1987,19 +1987,26 @@ static void _unused_sub_001E62E0(void)
     }
 
     const char *target = (const char *)XBOX_PTR(target_va);
-    /* Direct-mapped 256-entry cache for repeated lookups */
-    static struct { uint32_t self; uint32_t hash; uint32_t entry; } s_bfs_cache[256];
+    /* Direct-mapped cache for repeated lookups.  The BFS directory is walked
+     * for every file open and the loader repeats the same names, so 4K slots
+     * (48 KB of BSS) keep the scan off the hot path. */
+    static struct { uint32_t self; uint32_t hash; uint32_t entry; } s_bfs_cache[4096];
     uint32_t h = 2166136261u;
     for (const char *c = target; *c; c++) {
         uint8_t ch = (uint8_t)*c;
         if (ch >= 'A' && ch <= 'Z') ch += 32;
         h = (h ^ ch) * 16777619u;
     }
-    uint32_t slot = h & 255u;
+    uint32_t slot = h & 4095u;
     if (s_bfs_cache[slot].self == self && s_bfs_cache[slot].hash == h && s_bfs_cache[slot].entry) {
         uint32_t ce = s_bfs_cache[slot].entry;
         uint32_t cname_va = MEM32(ce);
-        if (cname_va && strcasecmp((const char *)XBOX_PTR(cname_va), target) == 0) {
+        /* A cached entry can outlive the directory it came from (the next
+         * archive is parsed into the same buffer).  Validate the name pointer
+         * before dereferencing it; a mismatch just falls through to the
+         * authoritative scan below. */
+        if (cname_va && cname_va < 0x04000000u &&
+            strcasecmp((const char *)XBOX_PTR(cname_va), target) == 0) {
             R->r_eax = ce;
             return;
         }
@@ -2986,7 +2993,66 @@ int xbox_usbd_trace_take(void) { return 0; }
 
 /* Bridge original lifted symbols from /root/fo2x/gen/ */
 extern void sub_001E62E0_orig(void);
-void sub_001E62E0(void) { sub_001E62E0_orig(); }
+void sub_001E62E0(void)
+{
+    static int fast = -1;
+    if (fast < 0) {
+        const char *e = getenv("RECOMP_BFS_NATIVE");
+        fast = !(e && e[0] == '0');
+    }
+    if (fast)
+        sub_001E62E0_fast();
+    else
+        sub_001E62E0_orig();
+}
+
+/* Fast native CRT isspace (sub_00219EAC). The Lua lexer calls it for every
+ * character; the lifted leaf re-reads the locale table through a helper call.
+ * The table lookup itself is two guest loads, so do it here.  The multi-byte
+ * locale path stays with the lifted leaf (mb_cur_max > 1). */
+extern void sub_00219EAC_orig(void);
+__attribute__((weak)) void sub_00219EAC(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    if (MEM32(0x330024u) > 1u) {
+        sub_00219EAC_orig();
+        return;
+    }
+    uint32_t tbl = MEM32(0x33001Cu);
+    uint32_t c = MEM32(R->r_esp + 4u);
+    R->r_eax = (uint32_t)(MEM8(tbl + c * 2u) & 8u);
+    R->r_esp += 4u;                     /* cdecl ret: caller removes the arg */
+}
+
+/* Fast native D3DX surface element compare/clear (sub_002CFBCC). The lifted
+ * loop calls sub_002CF966 for every 16-byte element; this is the same
+ * four-float comparison with the x87 helper inlined.  __thiscall: ecx=this,
+ * one stack argument, ret 4. */
+__attribute__((weak)) void sub_002CFBCC(void)
+{
+    RecompRegs *R = recomp_get_regs();
+    uint32_t sp = R->r_esp;
+    uint32_t p = MEM32(sp + 4u);
+    uint32_t end = p + (MEM32(R->r_ecx + 0x1050u) << 4);
+    uint32_t ref = R->r_ecx + 0x1Cu;
+    uint32_t last = R->r_eax;
+    int any = 0;
+    while (p < end) {
+        float a[4], b[4];
+        memcpy(a, (const void *)XBOX_PTR(p), sizeof a);
+        memcpy(b, (const void *)XBOX_PTR(ref), sizeof b);
+        last = (a[0] == b[0] && a[1] == b[1] &&
+                a[2] == b[2] && a[3] == b[3]) ? 1u : 0u;
+        any = 1;
+        if (last)
+            memset((void *)XBOX_PTR(p), 0, 16);
+        p += 16u;
+    }
+    if (any)
+        R->r_eax = last;
+    R->r_esp = sp + 8u;                 /* ret 4 */
+}
+
 extern void sub_001A22B0_orig(void);
 void sub_001A22B0(void) { sub_001A22B0_orig(); }
 extern void sub_00221B4F_orig(void);

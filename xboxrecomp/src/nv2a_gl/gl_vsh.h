@@ -52,6 +52,9 @@ uint32_t nv2a_gl_vsh_const_rows(const uint32_t (*prog)[4], uint32_t slots,
 /* GLSL ES (Vita): rebase c[] literals by `base` during the next
  * nv2a_gl_vsh_program call (must be idle again, base 0, on other paths). */
 void nv2a_gl_vsh_es_set_c_base(uint32_t base);
+/* GLSL ES (Vita): the declared c[] row count for the next program (clamped to
+ * the SGX543's 88 usable vertex uniform rows).  Reset to 192 afterwards. */
+void nv2a_gl_vsh_es_set_c_rows(uint32_t rows);
 /* GLSL ES (Vita): the vertex prelude for a program whose vertex parts are
  * parts[0..n) and whose fragment source is fsrc: declares what the parts
  * reference (c[rows]) and the varyings in nv2a_gl_es_varying_mask(fsrc).

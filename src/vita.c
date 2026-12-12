@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -182,12 +183,12 @@ static int log_open(void)
         return 0;
     if (!freopen(FO2X_VITA_LOG, "a", stderr))
         return 0;
-    /* 64 KB blocks, written out by the 500 ms flusher (and by
-     * vita_error_dialog / vita_shutdown). Before this stderr was unbuffered,
-     * and every fprintf of a hot path -- and every fflush at vblank -- was a
-     * separate SD write. */
+    /* 32 KB blocks, written out by the 500 ms flusher, the crash handler and
+     * the shader-compile-failure path.  Line-buffering stderr (and flushing
+     * every [FILE]/[THREAD]/[KERNEL] line) held the GIL on synchronous ux0:
+     * writes and starved the 48 kHz audio thread; do not do that again. */
     setvbuf(stdout, NULL, _IOFBF, 65536);
-    setvbuf(stderr, NULL, _IOFBF, 65536);
+    setvbuf(stderr, NULL, _IOFBF, 32768);
     {
         pthread_t t;
         pthread_attr_t attr;
@@ -198,6 +199,42 @@ static int log_open(void)
         pthread_attr_destroy(&attr);
     }
     return 1;
+}
+
+/* One-shot free-memory probe used by the renderer around the first derby
+ * frames: a silent exit right after a big shader build is usually malloc /
+ * sceGxm exhaustion, not a guest fault, so the log must show the pool. */
+void vita_log_mem(const char *tag)
+{
+    SceKernelFreeMemorySizeInfo mi = { .size = sizeof mi };
+    if (sceKernelGetFreeMemorySize(&mi) == 0)
+        vita_log("[MEM] %s: user=%d MB cdram=%d MB phycont=%d MB", tag,
+                 mi.size_user >> 20, mi.size_cdram >> 20,
+                 mi.size_phycont >> 20);
+}
+
+/* A hard fault on the game/render thread must leave the guest chain on the
+ * card: install_crash_reporter() is a no-op for Vita in main.c, and without
+ * this the process just disappears with the buffered tail of the log. */
+static void vita_crash_signal(int sig)
+{
+    signal(sig, SIG_DFL);       /* no recursion if the dump itself faults */
+    log_drain();
+    fprintf(stderr, "[CRASH] signal %d\n", sig);
+    print_guest_state();
+    fflush(stderr);
+    _exit(128 + sig);
+}
+
+static void install_crash_handler(void)
+{
+    /* Vita newlib's sigaction has no SA_SIGINFO/si_addr; the guest register
+     * dump is the useful part anyway. */
+    signal(SIGSEGV, vita_crash_signal);
+    signal(SIGBUS, vita_crash_signal);
+    signal(SIGILL, vita_crash_signal);
+    signal(SIGFPE, vita_crash_signal);
+    signal(SIGABRT, vita_crash_signal);
 }
 
 static void load_env(void)
@@ -253,9 +290,11 @@ void vita_boot(void)
     sceIoMkdir(FO2X_VITA_DIR "/game", 0777);
     sceIoMkdir(FO2X_VITA_DIR "/save", 0777);
 
-    /* Unbuffered before anything else prints, so the first lines are on disk. */
+    /* stdout unbuffered before anything else prints; stderr buffered so the
+     * file/thread log does not become a synchronous ux0: write per line. */
     setvbuf(stdout, NULL, _IONBF, 0);
-    setvbuf(stderr, NULL, _IOFBF, 65536);
+    setvbuf(stderr, NULL, _IOFBF, 32768);
+    install_crash_handler();
 
     sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, SCE_KERNEL_CPU_MASK_USER_0);
     sceKernelChangeThreadPriority(SCE_KERNEL_THREAD_ID_SELF, 0x60);

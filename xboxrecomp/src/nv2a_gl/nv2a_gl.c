@@ -1,5 +1,8 @@
 extern void fo2_vita_frame_tick(void);
 extern void fo2_vita_state_probe(void);     /* src/recomp_manual.c (Vita) */
+#if defined(__vita__)
+extern void vita_log_mem(const char *tag);
+#endif
 int xbox_log_quiet(void);                   /* kernel_bridge.c */
 /*
  * nv2a_gl.c -- an OpenGL 3.3 core renderer for the pushbuffer executor.
@@ -870,7 +873,7 @@ if (s_decode && (color == 0x06 || color == 0x07) && w >= 1 && h >= 1) {
 #if defined(__vita__)
         {
             static int tfail = 0;
-            if (tfail < 10) { tfail++; fprintf(stderr, "[TEXDBG FAIL %d] va=%08X color=0x%02X %ux%u pitch=%u\n", tfail, va, color, w, h, pitch); fflush(stderr); }
+            if (tfail < 10) { tfail++; fprintf(stderr, "[TEXDBG FAIL %d] va=%08X color=0x%02X %ux%u pitch=%u\n", tfail, va, color, w, h, pitch); }
         }
 #endif
         static const uint32_t magenta = 0xFFFF00FFu;
@@ -1069,8 +1072,8 @@ static GLuint compile(GLenum type, const char *const *src, int n)
 }
 
 #if defined(__vita__)
-/* Flushed trace so a driver crash leaves the last step in the log. Limited to
- * the first handful of programs to keep a running game's log small. */
+/* Trace limited to the first handful of programs; the crash handler and the
+ * link/compile failure paths below do the actual flushing. */
 static void vp_dbg(const char *what, uint64_t key)
 {
     static int n;
@@ -1078,7 +1081,6 @@ static void vp_dbg(const char *what, uint64_t key)
         return;
     n++;
     fprintf(stderr, "[ESVP] %016llX %s\n", (unsigned long long)key, what);
-    fflush(stderr);
 }
 
 /* The vertex main() for a real program, with a tail that references every
@@ -1381,7 +1383,9 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
              * (a program reading c[58..124] becomes c[67], not c[125]). */
             rows = nv2a_gl_vsh_const_rows(b->vp_program, b->vp_slots,
                                           b->vp_start, &c_base);
+            if (rows > 88) rows = 88;     /* SGX543 vertex uniform limit */
             nv2a_gl_vsh_es_set_c_base(c_base);
+            nv2a_gl_vsh_es_set_c_rows(rows);
             if (nv2a_gl_vsh_program(b->vp_program, b->vp_slots, b->vp_start,
                                     vbody, sizeof vbody) >= 0) {
                 parts[0] = vbody;
@@ -1393,6 +1397,7 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
                 np = 2;
             }
             nv2a_gl_vsh_es_set_c_base(0);
+            nv2a_gl_vsh_es_set_c_rows(192);
         }
         if (np > 0) {
             nlocs = nv2a_gl_vsh_es_locs(amask, loc);
@@ -1408,9 +1413,8 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
                     vs[nvs++] = nv2a_gl_vsh_es_attribs(amask, loc);
                     vs[nvs++] = rbody;
                     if (np == 2) vs[nvs++] = rmain;
-                    fprintf(stderr, "[ESVP] %016llX compiling vsh (np=%d rows=%u amask=%04X nloc=%d)\n",
-                            (unsigned long long)vkey, np, rows, amask, nlocs);
-                    fflush(stderr);
+                    fprintf(stderr, "[ESVP] %016llX compiling vsh (np=%d rows=%u base=%u amask=%04X nloc=%d)\n",
+                            (unsigned long long)vkey, np, rows, c_base, amask, nlocs);
                     v = compile(GL_VERTEX_SHADER, vs, nvs);
                     vp_dbg("vsh compiled", vkey);
                     {
@@ -1546,7 +1550,6 @@ static GlProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
                             fprintf(stderr, "[ESVP] %016llX OK amask=%04X live=%04X"
                                             " np=%d rows=%u\n",
                                     (unsigned long long)vkey, amask, live, nlocs, rows);
-                            fflush(stderr);
                         }
                     } else if (!v || !fr) {
                         fprintf(stderr, "[ESVP] %016llX compile FAILED%s%s\n",
@@ -1893,7 +1896,6 @@ static void apply_state(const uint32_t *r, int has_depth, const GlSurf *s)
             fprintf(stderr, "[Z3D] #%d func=0x%X mask=%u blend=%u cull=%u(face=0x%X front=0x%X) zmax=0x%X fmt=0x%X\n",
                     z_logged, r[0x354/4], r[0x35C/4], r[0x304/4],
                     r[0x308/4], r[0x39C/4], r[0x3A0/4], zmax, r[0x208/4]);
-            fflush(stderr);
         }
     }
     if (r[0x304 / 4]) {
@@ -2210,7 +2212,6 @@ static int vita_upload_vp(const Nv2aRawBatch *b, const GlProg *gp)
             fprintf(stderr, "[ESVP] vupload nv=%u amask=%04X loc0=%u loc1=%u\n",
                     nv, gp->es_amask, (unsigned)gp->es_loc[0],
                     (unsigned)gp->es_loc[9]);
-            fflush(stderr);
         }
     }
 
@@ -2261,7 +2262,6 @@ static int vita_upload_vp(const Nv2aRawBatch *b, const GlProg *gp)
             shown++;
             fprintf(stderr, "[ESVP] vupload arrays (loc0=%d loc1=%d)\n",
                     used[0], used[1]);
-            fflush(stderr);
         }
     }
     for (k = 0; k < VP_LOC_MAX; k++) {
@@ -2536,6 +2536,27 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
     }
     if (!p)
         return;
+#if defined(__vita__)
+    {
+        /* The derby-start silent exit (no SIGSEGV) happens after the shader
+         * build but before the first frame lands.  Name the draw and the
+         * free pool once per matching program, so a malloc/sceGxm failure is
+         * distinguishable from a guest fault. */
+        static unsigned derby_n;
+        if (derby_n < 5 &&
+            (p->vkey == 0x8325C1CF7773DB63ULL ||
+             p->vkey == 0x3675EA70159E29ADULL)) {
+            derby_n++;
+            fprintf(stderr, "[DERBY] draw #%u total=%u vkey=%016llX xform=%u"
+                            " prim=%u n=%u fallback=%d surf=%ux%u\n",
+                    derby_n, s_dbg_draws, (unsigned long long)p->vkey,
+                    b->xform, b->prim, b->index_count, p->is_fallback,
+                    s->w, s->h);
+            if (derby_n == 1)
+                vita_log_mem("first derby draw");
+        }
+    }
+#endif
 #if defined(__vita__)
     if (p->is_fallback) {
         if (b->xform == 2) s_dbg_vp_fb++;
@@ -2844,7 +2865,6 @@ static void gl_draw_raw(const Nv2aRawBatch *b)
                     r[0x354 / 4], r[0x35C / 4], r[0x308 / 4], r[0x39C / 4],
                     r[0x3A0 / 4], r[0x208 / 4], zmax_of(r), surf[2],
                     s->ds, s->ds_on, (int)glIsEnabled(GL_DEPTH_TEST), b->vp_start);
-            fflush(stderr);
         }
     }
 #endif
@@ -3032,7 +3052,6 @@ static void gl_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
                 fprintf(stderr, "[CLEAR] surf=%08X flags=%X zeta=%08X z=%u/%u "
                         "zdepth=%.6f override=%s\n", s->va, flags,
                         rs ? rs->zeta_va : 0u, z, zmax, dv, zc ? zc : "no");
-                fflush(stderr);
             }
         }
     }
@@ -4146,7 +4165,6 @@ swap:
             if (SDL_NumJoysticks() > 0) {
                 SDL_JoystickOpen(0);
                 fprintf(stderr, "[VITA_PAD] nv2a_gl opened joystick 0 (num=%d)\n", SDL_NumJoysticks());
-                fflush(stderr);
             }
         }
 #endif
